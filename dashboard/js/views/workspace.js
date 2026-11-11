@@ -1,12 +1,14 @@
 /* K 线工作区：1/2/4 布局、每面板独立周期/指标、股票联动 + 时间轴联动、交易标记 */
-import { h, clear, fmt, pct, chgClass, fmtBarTime, dateToTs, toast, openPopover, closePopover } from '../util.js?v=20261106aa';
-import { API } from '../api.js?v=20261106aa';
-import { KlineChart } from '../chart_adapter.js?v=20261106aa';
-import { ChartDrawings } from '../chart_drawings.js?v=20261106aa';
-import { AVAILABLE_PERIODS, INDICATORS, PERIODS, panelCount } from '../store.js?v=20261106aa';
+import { h, clear, fmt, pct, chgClass, fmtBarTime, dateToTs, toast, openPopover, closePopover } from '../util.js?v=20261106ah';
+import { API } from '../api.js?v=20261106ah';
+import { KlineChart } from '../chart_adapter.js?v=20261106ah';
+import { ChartDrawings } from '../chart_drawings.js?v=20261106ah';
+import { AVAILABLE_PERIODS, INDICATORS, PERIODS, panelCount } from '../store.js?v=20261106ah';
 
 const MA_PERIODS = [5, 10, 20, 30, 60, 120];
 const MA_COLORS = { 5: '#f5c518', 10: '#f472b6', 20: '#60a5fa', 30: '#34d399', 60: '#c084fc', 120: '#fb923c' };
+const SENT_INDEXES = [['000300.SH', '沪深300'], ['399006.SZ', '创业板指'], ['399986.SZ', '中证银行']];
+const SENT_MA_PERIODS = [5, 10, 20, 30, 60, 120];
 
 function loadMaState(key) {
   try {
@@ -98,10 +100,36 @@ class Panel {
       this.maBar.appendChild(h('label', { title: `MA${p}` }, cb,
         h('span', { class: 'dot', style: `background:${MA_COLORS[p]}` }), String(p)));
     }
+    this.predMaKey = `marco.predictMa.${this.view.pageKey || 'workspace'}.${this.index}`;
+    this.predMaState = [60, 120];
+    try {
+      const raw = JSON.parse(localStorage.getItem(this.predMaKey) || 'null');
+      if (Array.isArray(raw)) this.predMaState = raw.filter((x) => [60, 120].includes(x));
+    } catch (e) { /* ignore */ }
+    this.predMaBar = h('div', { class: 'ws-ma-bar ws-pred-ma-bar', hidden: true });
+    this.predMaCbs = {};
+    for (const p of [60, 120]) {
+      const cb = h('input', { type: 'checkbox', checked: this.predMaState.includes(p) });
+      this.predMaCbs[p] = cb;
+      cb.addEventListener('change', () => {
+        const set = new Set(this.predMaState);
+        if (cb.checked) set.add(p); else set.delete(p);
+        this.predMaState = [60, 120].filter((x) => set.has(x));
+        try { localStorage.setItem(this.predMaKey, JSON.stringify(this.predMaState)); } catch (e) { /* ignore */ }
+        this.renderChart();
+      });
+      this.predMaBar.appendChild(h('label', { class: 'pred', title: `预测MA${p}（T-0 48根按T-1收盘合成）` }, cb,
+        h('span', { class: 'dot', style: `background:${p === 60 ? '#e879f9' : '#2dd4bf'}` }), `预${p}`));
+    }
     this.chartEl.appendChild(this.maBar);
+    this.chartEl.appendChild(this.predMaBar);
+    this.sentMaBar = h('div', { class: 'ws-sent-ma-bar' });
+    this.sentHost = h('div', { class: 'ws-sent-chart' }, this.sentMaBar);
+    this.sentTip = h('div', { class: 'ws-sent-tip', hidden: true });
+    this.sentHost.appendChild(this.sentTip);
     this.hoverEl = h('div', { class: 'ws-hover', hidden: true });
     this.chartEl.appendChild(this.hoverEl);
-    this.body = h('div', { class: 'ws-body' }, this.chartEl, this.readout, this.markerTag, this.overlay);
+    this.body = h('div', { class: 'ws-body' }, this.chartEl, this.sentHost, this.readout, this.markerTag, this.overlay);
     this.el = h('div', { class: 'ws-panel', 'data-panel': this.index }, head, this.body);
     this.el.addEventListener('mousedown', () => this.view.setActive(this.index), true);
   }
@@ -228,7 +256,9 @@ class Panel {
         this.bars = this.bars.filter((b) => barYmdAny(b.time) < this.view.cutoffDate);
       }
       this._updateRangeTag();
+      this._computePredictMa();
       this.renderChart();
+      this._updateSentimentForRange();
       this.setStatus('ok');
     } catch (e) {
       if (token !== this.loadToken) return;
@@ -246,7 +276,7 @@ class Panel {
     clearTimeout(this._suppressTimer);
     this._suppressTimer = setTimeout(() => { this._suppressRange = false; }, 350);
     try {
-      chart.render(this.bars, this.state.period, this.state.indicators, { markers, focus, fullRange: !!this.view.endDate || (!!this.view.rangeEnd && this.state.period !== '1d'), ma: this.maState, hideLastValue: !!this.view.hideLastPriceLine, dayGrid: this.state.period === '5m' && !!this.view.rangeEnd, code: this.state.code });
+      chart.render(this.bars, this.state.period, this.state.indicators, { markers, focus, fullRange: !!this.view.endDate || (!!this.view.rangeEnd && this.state.period !== '1d'), ma: this.maState, hideLastValue: !!this.view.hideLastPriceLine, dayGrid: this.state.period === '5m' && !!this.view.rangeEnd, code: this.state.code, predictMa: this._selectedPredictMa() });
       // 5m 按日网格由 chart_adapter 的原生 primitive 绘制（随缩放移动）
       if (this.view.hideLastPriceLine && chart.candle) {
         try { chart.candle.applyOptions({ priceLineVisible: false, lastValueVisible: false }); } catch (e) { /* ignore */ }
@@ -269,6 +299,221 @@ class Panel {
     this._updatePrice();
     this._updateMarkerTag();
     this.readout.textContent = '';
+  }
+
+  _sentMaKey() {
+    return `marco.ws.sentma.${this.view.pageKey || 'workspace'}.${this.index}`;
+  }
+
+  _updateSentimentForRange() {
+    const active = this.state.period === '5m' && this.view.rangeStart && this.view.rangeEnd;
+    this.body.classList.toggle('has-sent', !!active);
+    this.sentHost.hidden = !active;
+    if (!active) {
+      this._sentData = null;
+      this._sentKey = null;
+      if (this.sentChart) { try { this.sentChart.remove(); } catch (e) { /* ignore */ } this.sentChart = null; }
+      return;
+    }
+    const key = `${this.view.rangeStart}-${this.view.rangeEnd}`;
+    if (this._sentKey === key && this._sentData) { this._renderSentimentSub(); return; }
+    this._sentKey = key;
+    this._sentToken = (this._sentToken || 0) + 1;
+    const token = this._sentToken;
+    const end = this.view.rangeEnd;
+    const start = this.view.rangeStart;
+    Promise.all(SENT_INDEXES.map(([code]) => API.kline(code, '5m', 600, end)))
+      .then((resList) => {
+        if (token !== this._sentToken) return;
+        const maps = resList.map((res) => {
+          const m = new Map();
+          for (const b of (res.bars || [])) {
+            const y = barYmdAny(b.time);
+            if (y >= start && y <= end) m.set(b.time, Number(b.close));
+          }
+          return m;
+        });
+        const times = [...maps[0].keys()].filter((t) => maps.every((m) => m.has(t)));
+        const out = [];
+        const closes = maps.map((m) => times.map((t) => m.get(t)));
+        for (let i = 0; i < times.length; i++) {
+          let value = null, comps = null;
+          if (i >= 59) {
+            const vals = [];
+            for (let k = 0; k < 3; k++) {
+              const arr = closes[k];
+              const ma5 = (arr[i] + arr[i - 1] + arr[i - 2] + arr[i - 3] + arr[i - 4]) / 5;
+              let ma60 = 0;
+              for (let j = i - 59; j <= i; j++) ma60 += arr[j];
+              ma60 /= 60;
+              const v = ma60 ? (ma5 - ma60) / ma60 : 0;
+              vals.push(k === 2 ? -v : v);
+            }
+            comps = { h300: vals[0], cyb: vals[1], bank: vals[2] };
+            value = (vals[0] + vals[1] + vals[2]) / 3;
+          }
+          out.push({ time: times[i], value, ...(comps || {}) });
+        }
+        this._sentData = out;
+        this._renderSentimentSub();
+      })
+      .catch((e) => { console.error('sentiment fetch', e); if (token === this._sentToken) { this._sentData = null; this._clearSentChart(); } });
+  }
+
+  _clearSentChart() {
+    this.body.classList.remove('has-sent');
+    if (this.sentChart) { try { this.sentChart.remove(); } catch (e) { /* ignore */ } this.sentChart = null; }
+  }
+
+  _renderSentimentSub() {
+    const LWg = window.LightweightCharts;
+    const data = this._sentData || [];
+    if (!LWg || !data.length) { this._clearSentChart(); return; }
+    if (this.sentChart) { try { this.sentChart.remove(); } catch (e) { /* ignore */ } this.sentChart = null; }
+    this.body.classList.add('has-sent');
+    this.sentHost.hidden = false;
+    clear(this.sentHost);
+    this.sentHost.appendChild(this.sentMaBar);
+    this.sentHost.appendChild(this.sentTip);
+    const chart = LWg.createChart(this.sentHost, {
+      autoSize: true,
+      layout: { background: { color: 'transparent' }, textColor: '#8b9bb0', fontSize: 10 },
+      grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
+      rightPriceScale: { borderColor: '#24354a', scaleMargins: { top: 0.12, bottom: 0.12 } },
+      timeScale: { borderColor: '#24354a', timeVisible: false },
+      crosshair: { mode: LWg.CrosshairMode ? LWg.CrosshairMode.Normal : 0,
+        vertLine: { visible: true, color: '#94a3b8', width: 1, style: 2, labelVisible: true },
+        horzLine: { visible: true, color: '#94a3b8', width: 1, style: 2, labelVisible: true } },
+    });
+    this.sentChart = chart;
+    let series;
+    if (LWg.BaselineSeries) {
+      series = chart.addSeries(LWg.BaselineSeries, {
+        baseValue: { type: 'price', price: 0 },
+        topLineColor: '#ef4444', bottomLineColor: '#22c55e',
+        topFillColor1: 'rgba(239,68,68,0.22)', topFillColor2: 'rgba(239,68,68,0.03)',
+        bottomFillColor1: 'rgba(34,197,94,0.03)', bottomFillColor2: 'rgba(34,197,94,0.22)',
+        lineWidth: 2, priceLineVisible: false, lastValueVisible: true,
+      });
+    } else series = chart.addSeries(LWg.LineSeries, { color: '#22c55e', lineWidth: 2, priceLineVisible: false });
+    series.setData(data.map((x) => (x.value == null ? { time: x.time } : { time: x.time, value: x.value })));
+    try { series.createPriceLine({ price: 0, color: '#64748b', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '0' }); } catch (e) { /* ignore */ }
+    const maColors = { 5: '#f5c518', 10: '#f472b6', 20: '#60a5fa', 30: '#34d399', 60: '#c084fc', 120: '#fb923c' };
+    let maSel = [5, 60];
+    try {
+      const raw = JSON.parse(localStorage.getItem(this._sentMaKey()) || 'null');
+      if (Array.isArray(raw)) maSel = raw.filter((x) => SENT_MA_PERIODS.includes(x));
+    } catch (e) { /* ignore */ }
+    const maSeries = {};
+    const values = data.map((x) => x.value);
+    const calcMa = (i, p) => {
+      if (i < p - 1) return null;
+      let sum = 0;
+      for (let j = i - p + 1; j <= i; j++) { if (values[j] == null) return null; sum += values[j]; }
+      return sum / p;
+    };
+    const redrawMa = () => {
+      for (const [p, sr] of Object.entries(maSeries)) { try { chart.removeSeries(sr); } catch (e) { /* ignore */ } delete maSeries[p]; }
+      for (const p of maSel) {
+        const sr = chart.addSeries(LWg.LineSeries, { color: maColors[p], lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        sr.setData(data.map((x, i) => ({ time: x.time, value: calcMa(i, p) })).filter((x) => x.value != null));
+        maSeries[p] = sr;
+      }
+    };
+    clear(this.sentMaBar);
+    this.sentMaBar.appendChild(h('span', { class: 'ws-sent-title' }, '5m情绪'));
+    for (const p of SENT_MA_PERIODS) {
+      const cb = h('input', { type: 'checkbox', checked: maSel.includes(p) });
+      cb.addEventListener('change', () => {
+        if (cb.checked) { if (!maSel.includes(p)) maSel.push(p); } else maSel = maSel.filter((x) => x !== p);
+        maSel.sort((a, b) => a - b);
+        try { localStorage.setItem(this._sentMaKey(), JSON.stringify(maSel)); } catch (e) { /* ignore */ }
+        redrawMa();
+      });
+      this.sentMaBar.appendChild(h('label', { title: `情绪MA${p}` }, cb,
+        h('span', { class: 'dot', style: `background:${maColors[p]}` }), String(p)));
+    }
+    redrawMa();
+    chart.subscribeCrosshairMove((param) => {
+      if (!param || !param.time) { this.sentTip.hidden = true; return; }
+      const row = data.find((x) => String(x.time) === String(param.time));
+      if (!row) { this.sentTip.hidden = true; return; }
+      const fmtv = (v) => v == null ? '—' : Number(v).toFixed(4);
+      this.sentTip.innerHTML = `<div class="t">${fmtBarTime(row.time, '5m')}</div>`
+        + `<div class="r"><span>情绪</span><span>${fmtv(row.value)}</span></div>`
+        + `<div class="r"><span>沪深300</span><span>${fmtv(row.h300)}</span></div>`
+        + `<div class="r"><span>创业板指</span><span>${fmtv(row.cyb)}</span></div>`
+        + `<div class="r"><span>银行(反向)</span><span>${fmtv(row.bank)}</span></div>`;
+      this.sentTip.hidden = false;
+    });
+    // 主副图时间轴 + 十字线联动（拖拽过程中不强制同步，避免边缘放大）
+    if (this.chart && this.chart.chart) {
+      const main = this.chart.chart;
+      let syncing = false;
+      let timer = null;
+      const bind = (src, dst) => src.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (!range || syncing) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (syncing) return;
+          syncing = true;
+          try { dst.timeScale().setVisibleLogicalRange(src.timeScale().getVisibleLogicalRange()); } catch (e) { /* ignore */ } finally { syncing = false; }
+        }, 160);
+      });
+      bind(main, chart);
+      bind(chart, main);
+      let crossSyncing = false;
+      const bindCross = (src, dst, dstSeries) => src.subscribeCrosshairMove((param) => {
+        if (crossSyncing) return;
+        if (!param || !param.time) { try { dst.clearCrosshairPosition(); } catch (e) { /* ignore */ } return; }
+        crossSyncing = true;
+        try { dst.setCrosshairPosition(0, param.time, dstSeries); } catch (e) { /* ignore */ } finally { crossSyncing = false; }
+      });
+      bindCross(main, chart, series);
+      bindCross(chart, main, this.chart.candle);
+      try {
+        const lr = main.timeScale().getVisibleLogicalRange();
+        if (lr) chart.timeScale().setVisibleLogicalRange(lr);
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  _computePredictMa() {
+    this.predMaData = null;
+    if (this.predMaBar) this.predMaBar.hidden = !(this.state.period === '5m' && this.view.t0Date);
+    if (this.state.period !== '5m' || !this.view.t0Date) return;
+    const t0 = this.view.t0Date;
+    const idxs = [];
+    const prev = [];
+    for (const b of this.bars) {
+      const y = barYmdAny(b.time);
+      if (y === t0) idxs.push(b);
+      else if (y < t0) prev.push(b);
+    }
+    if (!idxs.length || !prev.length) return;
+    const base = Number(prev[prev.length - 1].close);
+    if (!Number.isFinite(base)) return;
+    const seq = prev.concat(idxs.map((b) => ({ time: b.time, close: base })));
+    const closes = seq.map((b) => Number(b.close));
+    const out = {};
+    for (const p of [60, 120]) {
+      const arr = [];
+      for (let k = prev.length; k < seq.length; k++) {
+        if (k + 1 < p) continue;
+        let sum = 0;
+        for (let j = k - p + 1; j <= k; j++) sum += closes[j];
+        arr.push({ time: seq[k].time, value: sum / p });
+      }
+      out[p] = arr;
+    }
+    this.predMaData = out;
+  }
+
+  _selectedPredictMa() {
+    if (!this.predMaData) return null;
+    const out = {};
+    for (const p of this.predMaState) if (this.predMaData[p] && this.predMaData[p].length) out[p] = this.predMaData[p];
+    return Object.keys(out).length ? out : null;
   }
 
   _updateRangeTag() {
@@ -326,11 +571,19 @@ class Panel {
     const volText = Number.isFinite(vol) ? (vol / 10000).toFixed(1) + ' 万' : '—';
     const amt = Number(b.amount);
     const amtText = Number.isFinite(amt) && amt > 0 ? (amt / 100000000).toFixed(2) + ' 亿' : null;
+    const pred = [];
+    if (this.predMaData && this.view.t0Date && barYmdAny(b.time) === this.view.t0Date) {
+      for (const p of this.predMaState) {
+        const hit = (this.predMaData[p] || []).find((x) => String(x.time) === String(b.time));
+        if (hit) pred.push(`预MA${p} ${hit.value.toFixed(2)}`);
+      }
+    }
     const cls = chg > 0 ? 'up' : chg < 0 ? 'down' : '';
     this.hoverEl.innerHTML = `<div class="t">${timeText}</div>`
       + `<div class="r"><span>开 ${Number(b.open).toFixed(2)}</span><span>高 ${Number(b.high).toFixed(2)}</span><span>低 ${Number(b.low).toFixed(2)}</span><span>收 ${Number(b.close).toFixed(2)}</span></div>`
       + `<div class="r"><span class="${cls}">涨跌 ${chg == null ? '—' : (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%'}</span><span>量 ${volText}</span>${amtText ? `<span>额 ${amtText}</span>` : ''}</div>`
-      + (ma.length ? `<div class="r ma">${ma.join(' · ')}</div>` : '');
+      + (ma.length ? `<div class="r ma">${ma.join(' · ')}</div>` : '')
+      + (pred.length ? `<div class="r ma pred">${pred.join(' · ')}</div>` : '');
     this.hoverEl.hidden = false;
   }
 
@@ -412,6 +665,7 @@ export class WorkspaceView {
     this.endDate = null;
     this.rangeStart = null;
     this.rangeEnd = null;
+    this.t0Date = null;
     this.pageKey = 'workspace';
   }
 

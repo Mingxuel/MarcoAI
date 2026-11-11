@@ -26,7 +26,7 @@ MIN_COMMISSION = 5.0
 STAMP_RATE = 5e-4
 DEFAULT_STOP = -0.05
 CACHE_TTL = 3600.0
-ENGINE_VERSION = 9  # 4: 增加回测区间内交易日序列 tradingDates（个股 lc5 前收买入 / 旧卖法涨停优先 / env MA60 不含 T-1）
+ENGINE_VERSION = 10  # 4: 增加回测区间内交易日序列 tradingDates（个股 lc5 前收买入 / 旧卖法涨停优先 / env MA60 不含 T-1）
 VDIR = os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc")
 
 
@@ -566,7 +566,7 @@ def _equity_candle(prev, close, paths):
     return {"open": round(prev, 2), "high": round(high, 2), "low": round(low, 2), "close": round(close, 2)}
 
 
-def _sentiment_series(trading_dates):
+def _sentiment_series(trading_dates, capital_candles=None):
     """三指数情绪：(MA5-MA60)/MA60；银行反向；三者平均。T-1 数据，缺失=null。"""
     codes = [("000300.SH", 1), ("399006.SZ", 1), ("399986.SZ", -1)]
     daily = {}
@@ -602,7 +602,16 @@ def _sentiment_series(trading_dates):
                 comps["value"] = value
         out.append({"time": t[:4] + "-" + t[4:6] + "-" + t[6:8], "value": value,
                     "h300": comps.get("000300.SH"), "cyb": comps.get("399006.SZ"),
-                    "bank": comps.get("399986.SZ")})
+                    "bank": comps.get("399986.SZ"), "capital": None})
+    if capital_candles and len(capital_candles) == len(out):
+        vals = [float(c.get("close") or 0) for c in capital_candles]
+        for i, row in enumerate(out):
+            if i < 59:
+                continue
+            ma5 = sum(vals[i - 4:i + 1]) / 5.0
+            ma60 = sum(vals[i - 59:i + 1]) / 60.0
+            if ma60:
+                row["capital"] = round((ma5 - ma60) / ma60 * 100.0, 3)
     return out
 
 
@@ -813,7 +822,7 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
                  "low": round(last_cap, 2), "close": round(last_cap, 2)}
         capital_candles.append({"time": d[:4] + "-" + d[4:6] + "-" + d[6:8], **c})
         last_cap = c["close"]
-    sentiment = _sentiment_series(trading_dates)
+    sentiment = _sentiment_series(trading_dates, capital_candles)
     payload = {
         "ok": True,
         "strategy": strategy,

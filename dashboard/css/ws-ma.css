@@ -8,3 +8,37 @@
 .ws-ma-bar input { width: 10px; height: 10px; margin: 0; }
 .ws-ma-bar .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
 @media (max-width: 1200px) { .ws-ma-bar { display: none; } }
+
+.ws-pred-ma-bar { top: 28px; border-color: #3b2a4a; }
+.ws-pred-ma-bar label.pred { color: #e879f9; }
+.ws-pred-ma-bar .dot { box-shadow: 0 0 0 1px rgba(255,255,255,.25); }
+@media (max-width: 1200px) { .ws-pred-ma-bar { display: none; } }
+
+.ws-pred-ma-bar[hidden] { display: none !important; }
+
+/* 5m 情绪副图 */
+.ws-sent-chart {
+  display: none; position: absolute; left: 0; right: 0; bottom: 0; height: 118px; z-index: 6;
+  background: #0a1017; border-top: 1px solid var(--border-soft);
+}
+.ws-sent-chart[hidden] { display: none !important; }
+.ws-body.has-sent .ws-chart { bottom: 118px; }
+.ws-body.has-sent .ws-sent-chart { display: block; }
+.ws-sent-ma-bar {
+  position: absolute; top: 2px; left: 6px; z-index: 8; display: flex; align-items: center; gap: 5px;
+  padding: 2px 5px; background: rgba(14,20,29,.9); border: 1px solid var(--border-soft);
+  border-radius: 5px; font-size: 9.5px; color: var(--muted); flex-wrap: wrap; max-width: calc(100% - 12px);
+}
+.ws-sent-ma-bar .ws-sent-title { color: #93c5fd; margin-right: 2px; }
+.ws-sent-ma-bar label { display: inline-flex; align-items: center; gap: 2px; cursor: pointer; }
+.ws-sent-ma-bar input { width: 10px; height: 10px; margin: 0; }
+.ws-sent-ma-bar .dot { width: 6px; height: 6px; border-radius: 50%; }
+.ws-sent-tip {
+  position: absolute; left: 6px; top: 24px; z-index: 9; pointer-events: none;
+  background: rgba(11,16,23,.94); border: 1px solid var(--border-soft); border-radius: 5px;
+  padding: 4px 7px; font-size: 10px; color: #c7d5e6; font-family: var(--mono); line-height: 1.55;
+}
+.ws-sent-tip[hidden] { display: none !important; }
+.ws-sent-tip .t { color: #dbe7f5; margin-bottom: 2px; }
+.ws-sent-tip .r { display: flex; gap: 8px; justify-content: space-between; color: var(--muted); }
+@media (max-width: 1200px) { .ws-sent-chart, .ws-body.has-sent .ws-chart { display: none !important; } }

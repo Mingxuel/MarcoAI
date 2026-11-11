@@ -1,8 +1,8 @@
 /* 策略回测页：策略/买入/卖出三选择 + 8 指标卡 + 资金 K 线 + 月/季/年 + 收益分布 */
-import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106aa';
-import { API } from '../api.js?v=20261106aa';
-import { CapitalChart } from '../chart_adapter.js?v=20261106aa';
-import { ChartDrawings } from '../chart_drawings.js?v=20261106aa';
+import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106ah';
+import { API } from '../api.js?v=20261106ah';
+import { CapitalChart } from '../chart_adapter.js?v=20261106ah';
+import { ChartDrawings } from '../chart_drawings.js?v=20261106ah';
 
 const PICK_MODES = [
   { id: 'first', label: 'first · 当日候选第一只（单票）' },

@@ -2,7 +2,7 @@
  * 以后换 klinecharts 等只需改本文件（dashboard/vendor/klinecharts.min.js 已留作候选，
  * v10 UMD API 与 v9 不同且无 applyNewData，v1 采用本地已验证的 lightweight-charts 5.0.8）。
  */
-import { UP, DOWN, fmtBarTime, isIntraday } from './util.js?v=20261106aa';
+import { UP, DOWN, fmtBarTime, isIntraday } from './util.js?v=20261106ah';
 
 const LW = () => window.LightweightCharts;
 
@@ -374,6 +374,21 @@ export class KlineChart {
         this._dayGridPrim = new DayGridPrimitive(chart, candle, days);
         if (typeof candle.attachPrimitive === 'function') candle.attachPrimitive(this._dayGridPrim);
       } catch (e) { this._dayGridPrim = null; }
+    }
+
+    if (opts.predictMa) {
+      const pmColors = { 60: '#e879f9', 120: '#2dd4bf' };
+      for (const p of [60, 120]) {
+        const pts = opts.predictMa[p];
+        if (!pts || !pts.length) continue;
+        try {
+          const ps = chart.addSeries(LWg.LineSeries, {
+            color: pmColors[p], lineWidth: 1, lineStyle: 2,
+            priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+          }, 0);
+          ps.setData(pts);
+        } catch (e) { /* ignore */ }
+      }
     }
 
     this._bindEvents();
