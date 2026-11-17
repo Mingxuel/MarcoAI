@@ -6,8 +6,8 @@ export const PERIODS = [
   { id: '15m', label: '15 分钟', available: true },
   { id: '30m', label: '30 分钟', available: true },
   { id: '60m', label: '60 分钟（v1.1）', available: false, note: 'P1-10 开放（服务端已支持重采样）' },
-  { id: '1w', label: '周线（v1.1）', available: false, note: 'P1-10 开放（服务端已支持重采样）' },
-  { id: '1mo', label: '月线（v1.1）', available: false, note: 'P1-10 开放（服务端已支持重采样）' },
+  { id: '1w', label: '周线 1w', available: true },
+  { id: '1mo', label: '月线 1mo', available: true },
 ];
 
 export const AVAILABLE_PERIODS = PERIODS.filter((p) => p.available);

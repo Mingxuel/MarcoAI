@@ -1,7 +1,7 @@
 /* 选股训练 v2：按日期分组、列出每日全部候选、多选后等权计算。 */
-import { h, clear, fmt, pct, toast } from '../util.js?v=20261106ah';
-import { API } from '../api.js?v=20261106ah';
-import { WorkspaceView } from './workspace.js?v=20261106ah';
+import { h, clear, fmt, pct, toast } from '../util.js?v=20261106bd';
+import { API } from '../api.js?v=20261106bd';
+import { WorkspaceView } from './workspace.js?v=20261106bd';
 
 const INPUT_KEY = 'marco.training.inputs';
 const SELECT_KEY = 'marco.training.selected';
@@ -22,6 +22,8 @@ export class TrainingView {
     this.root = root; this.ctx = ctx;
     this.month = null; this.groups = []; this.items = [];
     this.results = {}; this.summary = null; this.daily = [];
+    const stList = (ctx.meta && ctx.meta.strategies) || [];
+    this.strategy = stList.includes('TPO_M5_PLUS') ? 'TPO_M5_PLUS' : (stList[0] || 'TPO_M5');
     this.inputs = loadInputs();
     this.selected = loadSelected();
     this.chart = null; this._mounted = false; this.leftWorkspace = null;
@@ -37,6 +39,9 @@ export class TrainingView {
   _build() {
     clear(this.root);
     this.monthSel = h('select', { class: 'sel', onchange: () => this._loadMonth(this.monthSel.value) });
+    this.strategySel = h('select', { class: 'sel', onchange: () => { this.strategy = this.strategySel.value; this._loadMonths(); } });
+    for (const st of ((this.ctx.meta && this.ctx.meta.strategies) || ['TPO_M5'])) this.strategySel.appendChild(h('option', { value: st }, st === 'TPO_M5_PLUS' ? 'TPO_M5+' : st));
+    this.strategySel.value = this.strategy;
     this.summaryEl = h('div', { class: 'tr-summary' });
     this.dailyEl = h('div', { class: 'tr-daily' });
     this.chartHost = h('div', { class: 'tr-left-ws' });
@@ -48,6 +53,7 @@ export class TrainingView {
           h('div', { class: 'page-sub' }, '按日期分组 · 每日全部候选 · 勾选后等权计算训练 vs B+ 原策略 · K 线只看 T-1')),
         h('div', { class: 'spacer' }),
         h('div', { class: 'tr-controls' },
+          h('span', { class: 'tool-label' }, '策略'), this.strategySel,
           h('span', { class: 'tool-label' }, '月份'), this.monthSel,
           h('button', { class: 'btn btn-primary btn-xs', onclick: () => this._calc() }, '计算勾选'),
           h('button', { class: 'btn btn-xs ghost', onclick: () => this._clear() }, '清空数据'))),
@@ -64,12 +70,14 @@ export class TrainingView {
     this.leftWorkspace = new WorkspaceView(this.chartHost, this.ctx);
     this.leftWorkspace.pageKey = 'training';
     this.leftWorkspace.hideLastPriceLine = true;
+    this.leftWorkspace.forceFour = true;
+    this.leftWorkspace.fixedPeriods = ['5m', '1d', '1w', '1mo'];
     this.leftWorkspace.mount();
   }
 
   async _loadMonths() {
     try {
-      const d = await fetchJson('/api/training/months');
+      const d = await fetchJson(`/api/training/months?strategy=${encodeURIComponent(this.strategy)}`);
       clear(this.monthSel);
       for (const m of d.months || []) this.monthSel.appendChild(h('option', { value: m }, `${m.slice(0, 4)}-${m.slice(4, 6)}`));
       const months = d.months || [];
@@ -92,7 +100,7 @@ export class TrainingView {
     this.results = {}; this.summary = null; this.daily = [];
     this._renderSummary();
     try {
-      const d = await fetchJson(`/api/training/list?month=${encodeURIComponent(month)}`);
+      const d = await fetchJson(`/api/training/list?month=${encodeURIComponent(month)}&strategy=${encodeURIComponent(this.strategy)}`);
       this.groups = d.groups || [];
       this.items = d.items || [];
       // 默认全不选：打开页面/切换月份时清空勾选；localStorage 只记录用户主动勾选
@@ -150,7 +158,7 @@ export class TrainingView {
 
   _renderTable() {
     clear(this.tableEl);
-    if (!this.groups.length) { this.tableEl.appendChild(h('div', { class: 'empty-box' }, '该月无 TPO_M5 候选')); return; }
+    if (!this.groups.length) { this.tableEl.appendChild(h('div', { class: 'empty-box' }, '该月无候选')); return; }
     const tb = h('tbody', {});
     for (const g of this.groups) {
       const keys = g.candidates.map((it) => this._key(it));
@@ -229,7 +237,7 @@ export class TrainingView {
     try {
       const d = await fetchJson('/api/training/calc', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, strategy: 'TPO_M5' }),
+        body: JSON.stringify({ items, strategy: this.strategy }),
       });
       this.results = {};
       for (const r of d.rows || []) this.results[`${r.date}_${r.code}`] = r;

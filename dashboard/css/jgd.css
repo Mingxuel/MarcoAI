@@ -1,0 +1,175 @@
+/* 交割单新布局：左 K 线 + 右按股票分组 */
+.jgd-kline-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 8px;
+  height: 590px;
+  min-height: 0;
+}
+.jgd-kline-panel, .jgd-group-panel {
+  height: 590px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.jgd-kline-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+}
+.jgd-kline-host { position: relative; width: 100%; height: 100%; }
+.jgd-kline-host .ws-grid { height: 100%; }
+.jgd-kline-host .ws-panel { height: 100%; }
+.jgd-kline-tip {
+  position: absolute;
+  z-index: 50;
+  min-width: 128px;
+  pointer-events: none;
+  background: rgba(11, 16, 23, .96);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 10px;
+  line-height: 1.6;
+  color: #c7d5e6;
+  font-family: var(--mono);
+  box-shadow: 0 4px 14px rgba(0,0,0,.35);
+}
+.jgd-kline-tip[hidden] { display: none !important; }
+.jgd-kline-tip .t { color: #dbe7f5; margin-bottom: 2px; }
+.jgd-kline-tip .r { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); }
+.jgd-kline-tip .up { color: #ef4444; }
+.jgd-kline-tip .down { color: #22c55e; }
+
+.jgd-sort { margin-left: auto; display: flex; gap: 4px; }
+.jgd-group-meta { flex: 0 0 auto; font-size: 9.5px; color: var(--muted); padding: 3px 7px; border-bottom: 1px solid var(--border-soft); }
+.jgd-group-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 4px 5px 8px; }
+.jgd-group {
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  margin-bottom: 5px;
+  background: #0d141d;
+  overflow: hidden;
+}
+.jgd-group.sel { border-color: #3b82f6; box-shadow: 0 0 0 1px rgba(59,130,246,.2); }
+.jgd-group-head {
+  display: block;
+  cursor: pointer;
+  padding: 4px 6px;
+  list-style: none;
+  user-select: none;
+  background: #0e1620;
+}
+.jgd-group-head::-webkit-details-marker { display: none; }
+.jgd-group[open] > .jgd-group-head { border-bottom: 1px solid var(--border-soft); }
+.jgd-g-line1 { display: flex; align-items: baseline; gap: 6px; font-size: 11px; }
+.jgd-g-line1 b { color: #e2e8f0; font-family: var(--mono); }
+.jgd-g-line1 span { color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jgd-g-pnl { margin-left: auto; font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+.jgd-g-pnl.up { color: #ef4444; }
+.jgd-g-pnl.down { color: #22c55e; }
+.jgd-g-count { flex: 0 0 auto; color: #64748b !important; font-size: 9px; }
+.jgd-g-line2 { display: flex; gap: 8px; font-size: 9px; color: #64748b; margin-top: 2px; font-family: var(--mono); flex-wrap: wrap; }
+.jgd-trade-row {
+  display: grid;
+  grid-template-columns: 1.55fr .5fr 1fr .8fr;
+  gap: 4px;
+  align-items: center;
+  padding: 2px 7px;
+  border-top: 1px solid rgba(255,255,255,.025);
+  font-family: var(--mono);
+  font-size: 9px;
+  cursor: pointer;
+  color: #b7c6d8;
+}
+.jgd-trade-row:hover { background: rgba(59,130,246,.08); }
+.jgd-trade-row .side { text-align: center; border-radius: 2px; font-size: 8.5px; padding: 0 2px; }
+.jgd-trade-row .side.buy { color: #fca5a5; background: rgba(239,68,68,.14); }
+.jgd-trade-row .side.sell { color: #86efac; background: rgba(34,197,94,.14); }
+.jgd-trade-row .num { text-align: right; }
+.jgd-trade-row .amt { color: #94a3b8; }
+.jgd-extra { margin-top: 8px; border: 1px solid var(--border-soft); border-radius: 6px; background: #0b1119; }
+.jgd-extra > summary { cursor: pointer; padding: 6px 9px; font-size: 10.5px; color: #93c5fd; user-select: none; }
+.jgd-extra-body { padding: 6px; border-top: 1px solid var(--border-soft); }
+.jgd-extra .jgd-grid { height: auto; }
+.jgd-extra .jgd-chart-panel, .jgd-extra .jgd-side-panel { height: 210px; }
+
+/* base page + metrics + charts */
+.jgd-page { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.jgd-controls { display: flex; align-items: center; gap: 6px; }
+.jgd-note { font-size: 10px; color: var(--muted); padding: 5px 8px; border: 1px solid var(--border-soft); border-radius: 5px; background: #0d141d; }
+.jgd-note.loading { color: #fbbf24; }
+.jgd-note.error { color: #f87171; }
+.jgd-metrics { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 6px; width: 100%; }
+.jgd-metric { background: var(--panel); border: 1px solid var(--border-soft); border-radius: 6px; padding: 6px 8px; min-width: 0; }
+.jgd-metric .k { font-size: 9.5px; color: var(--muted); white-space: nowrap; }
+.jgd-metric .v { font-size: 15px; font-weight: 700; font-family: var(--mono); color: #dbe7f5; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jgd-metric .v.up { color: #ef4444; }
+.jgd-metric .v.down { color: #22c55e; }
+.jgd-metric .s { font-size: 9px; color: #64748b; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jgd-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 8px; min-height: 0; }
+.jgd-chart-panel { min-height: 0; display: flex; flex-direction: column; height: 210px; }
+.jgd-chart-panel .panel-head, .jgd-side-panel .panel-head { flex: 0 0 auto; }
+.jgd-chart-body { padding: 3px 6px 4px; min-height: 0; }
+.jgd-side-panel { height: 210px; overflow: hidden; display: flex; flex-direction: column; }
+.jgd-svg { width: 100%; height: 100%; min-height: 120px; display: block; }
+.jgd-empty { color: var(--muted); font-size: 11px; padding: 24px; text-align: center; }
+.jgd-month-table { height: 100%; overflow: auto; font-size: 10px; font-family: var(--mono); }
+.jgd-month-row { display: grid; grid-template-columns: 54px 1fr 42px 70px 48px; gap: 5px; align-items: center; padding: 1px 3px; border-bottom: 1px solid rgba(255,255,255,.03); }
+.jgd-month-row.head { color: var(--muted); position: sticky; top: 0; background: #0e141d; font-family: inherit; }
+.jgd-month-row .num { text-align: right; }
+.jgd-mini { position: relative; display: flex; align-items: center; gap: 4px; background: #101923; height: 12px; border-radius: 2px; padding: 0 3px; overflow: hidden; isolation: isolate; }
+.jgd-mini i { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(96,165,250,.28); }
+.jgd-top-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 2px 6px; font-size: 9.5px; }
+.jgd-top-list { margin-bottom: 4px; }
+.jgd-top-head { color: #93c5fd; font-weight: 700; padding: 2px 0; }
+.jgd-top-row { display: grid; grid-template-columns: 18px 1fr auto auto; gap: 5px; align-items: center; padding: 1px 0; border-bottom: 1px solid rgba(255,255,255,.03); }
+.jgd-top-row .rank { color: #64748b; text-align: right; }
+.jgd-top-row .code { color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jgd-top-row .muted { color: #64748b; white-space: nowrap; font-size: 8.5px; }
+.jgd-top-row .num { font-family: var(--mono); white-space: nowrap; }
+.jgd-report { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 5px 8px; font-size: 10px; line-height: 1.65; color: #b9c8da; }
+.jgd-report p { margin: 0 0 3px; }
+.jgd-sugg-title { color: #93c5fd; font-weight: 700; margin-top: 4px; }
+.jgd-report ul { margin: 2px 0 0; padding-left: 16px; color: #b9c8da; }
+.jgd-report li { margin: 1px 0; }
+.jgd-table-panel { flex: 0 0 330px; height: 330px; max-height: 330px; min-height: 0; display: flex; flex-direction: column; }
+.jgd-tabs { margin-left: auto; display: flex; gap: 4px; }
+.jgd-table-body { min-height: 0; max-height: 292px; overflow: auto; padding: 0 0 4px; }
+.jgd-table-hint { font-size: 9.5px; color: var(--muted); padding: 2px 6px; }
+.jgd-table { width: 100%; border-collapse: collapse; font-size: 9.5px; font-family: var(--mono); }
+.jgd-table thead th { position: sticky; top: 0; background: #0e141d; color: var(--muted); font-weight: 600; text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--border-soft); z-index: 1; }
+.jgd-table td { padding: 2px 6px; border-bottom: 1px solid rgba(255,255,255,.025); color: #c7d5e6; white-space: nowrap; }
+.jgd-table .num { text-align: right; }
+.jgd-table .up { color: #ef4444; }
+.jgd-table .down { color: #22c55e; }
+@media (max-width: 1200px) {
+  .jgd-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .jgd-kline-split, .jgd-grid { grid-template-columns: 1fr; }
+  .jgd-chart-panel, .jgd-side-panel { height: 240px; }
+}
+
+/* 交易模式级分析 */
+.jgd-pattern-panel { flex: 0 0 auto; height: 360px; min-height: 0; display: flex; flex-direction: column; }
+.jgd-pattern-body { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 6px; padding: 4px 6px 6px; }
+.jgd-pattern-main { min-height: 0; overflow: auto; }
+.jgd-pattern-table-hint { font-size: 9px; color: var(--muted); padding: 2px 4px 4px; }
+.jgd-pattern-table { width: 100%; border-collapse: collapse; font-size: 9px; font-family: var(--mono); }
+.jgd-pattern-table th { position: sticky; top: 0; background: #0e141d; color: var(--muted); text-align: left; padding: 3px 5px; border-bottom: 1px solid var(--border-soft); z-index: 1; white-space: nowrap; }
+.jgd-pattern-table td { padding: 2px 5px; border-bottom: 1px solid rgba(255,255,255,.025); white-space: nowrap; color: #b9c8da; }
+.jgd-pattern-table td.mode { max-width: 310px; overflow: hidden; text-overflow: ellipsis; color: #dbe7f5; }
+.jgd-pattern-table .num { text-align: right; }
+.jgd-pattern-table .up { color: #ef4444; }
+.jgd-pattern-table .down { color: #22c55e; }
+.jgd-pattern-side { min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.jgd-pattern-list { border: 1px solid var(--border-soft); border-radius: 4px; padding: 3px 6px; background: #0d141d; font-size: 9px; line-height: 1.55; }
+.jgd-pattern-list.good { border-color: rgba(239,68,68,.3); }
+.jgd-pattern-list.bad { border-color: rgba(34,197,94,.28); }
+.jgd-pattern-list.diag { border-color: rgba(96,165,250,.28); }
+.jgd-pattern-title { color: #93c5fd; font-weight: 700; margin-bottom: 2px; }
+.jgd-pattern-list ul, .jgd-pattern-list ol { margin: 2px 0 0; padding-left: 14px; color: #b9c8da; }
+.jgd-pattern-list li { margin: 1px 0; }
+.jgd-pattern-empty { color: #64748b; }
+.jgd-pattern-list .jgd-sugg-title { margin-top: 3px; }

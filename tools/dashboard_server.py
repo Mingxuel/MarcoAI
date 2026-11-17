@@ -95,12 +95,19 @@ def load_backend():
 
 
 def safe_strategies():
+    out = []
     try:
         if BD is not None:
-            return list(BD.get_strategies() or [])
+            out = list(BD.get_strategies() or [])
     except BaseException as exc:  # noqa: BLE001
         print(f"[backend] get_strategies failed: {type(exc).__name__}: {exc}")
-    return ["TPO_M5"]
+    if not out:
+        out = ["TPO_M5"]
+    # 新策略 TPO_M5+：数据目录由盘后生成；存在目录才暴露，避免空选项报错
+    plus_dir = os.path.join(AIDATA_DIR, "STRATEGY", "TPO_M5_PLUS")
+    if os.path.isdir(plus_dir) and "TPO_M5_PLUS" not in out:
+        out.append("TPO_M5_PLUS")
+    return out
 
 
 # ---------------------------------------------------------------- small utils
@@ -221,6 +228,41 @@ def _daily_file(code):
         if os.path.isfile(p):
             return p
     return None
+
+
+def _period_file(code, period):
+    """1W/1MONTH 持久化文件优先；股票与指数目录都查，缺失返回 None（回退 1D 重采样）。"""
+    subs = ('1W', 'INDEX_1W') if period == '1w' else (('1MONTH', 'INDEX_1MONTH') if period == '1mo' else ())
+    for sub in subs:
+        p = os.path.join(AIDATA_DIR, sub, code)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _read_pipe_bars(path):
+    bars = []
+    try:
+        for line in _read_text_auto(path).splitlines():
+            parts = line.strip().split('|')
+            if len(parts) < 5:
+                continue
+            d = parts[0].strip()
+            if len(d) < 8 or not d[:8].isdigit():
+                continue
+            try:
+                y, m, day = int(d[0:4]), int(d[4:6]), int(d[6:8])
+                # 8 位 YYYYMMDD 是日期而非 epoch；用本地挂钟时间戳，
+                # 后续 _normalize_times/_display_ts 与 1D 同一约定转换。
+                ts = int(_dt.datetime(y, m, day).timestamp())
+                bars.append({"time": ts, "open": float(parts[1]), "high": float(parts[2]),
+                             "low": float(parts[3]), "close": float(parts[4]),
+                             "volume": float(parts[5]) if len(parts) > 5 else 0.0})
+            except (TypeError, ValueError, OverflowError):
+                continue
+    except OSError:
+        return []
+    return bars
 
 
 def _five_min_file(code):
@@ -353,6 +395,49 @@ def _degraded_picks(strategy, error):
         "months": [],
         "error": error,
     }
+
+
+def _read_text_auto(path):
+    """所有 STRATEGY/<策略>/<日期> 读取共用：utf-8-sig → utf-8 → gbk → gb18030 → latin-1。"""
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030", "gb2312", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1", "ignore")
+
+
+def _plus_tpo_window():
+    """TPO_M5+ 的 T/T-1 兜底窗口：取策略目录最新的两个有数据的日期。"""
+    folder = os.path.join(AIDATA_DIR, "STRATEGY", "TPO_M5_PLUS")
+    valid = []
+    try:
+        for name in sorted(os.listdir(folder), reverse=True):
+            if len(name) != 8 or not name.isdigit():
+                continue
+            p = os.path.join(folder, name)
+            rows = []
+            try:
+                for line in _read_text_auto(p).splitlines():
+                    parts = line.strip().split("|")
+                    if len(parts) >= 3 and parts[0]:
+                        try:
+                            mcap = float(parts[2])
+                        except ValueError:
+                            mcap = 0.0
+                        rows.append([parts[0].strip().upper(), parts[1].strip(), mcap])
+            except OSError:
+                continue
+            if rows:
+                valid.append((name, rows))
+    except OSError:
+        return {}
+    if not valid:
+        return {}
+    today, t_rows = valid[0]
+    prev, tm1_rows = (valid[1] if len(valid) > 1 else (None, []))
+    return {"today": today, "prev": prev, "T": t_rows, "TM1": tm1_rows, "source": "TPO_M5_PLUS"}
 
 
 def _add_pick_months(payload):
@@ -506,6 +591,59 @@ def _enrich_picks_detail(payload, strategy):
     return payload
 
 
+def _enrich_picks_s6(payload, strategy):
+    """为选股行补 S6 实算字段：sellS6/pnlS6/branchS6；PLUS 过滤日写 filteredDates。"""
+    if not isinstance(payload, dict):
+        return payload
+    be = _bplus_module()
+    if be is None:
+        return payload
+    try:
+        idx = be._load_index_data(ROOT, "s6", "s6")
+    except BaseException:
+        return payload
+    picks = payload.get("picks") or {}
+    filtered = []
+    if strategy == "TPO_M5_PLUS":
+        folder = os.path.join(AIDATA_DIR, "STRATEGY", "TPO_M5_PLUS")
+        for date in payload.get("dates") or []:
+            p = os.path.join(folder, str(date))
+            try:
+                has = os.path.isfile(p) and os.path.getsize(p) > 2
+            except OSError:
+                has = False
+            if not has:
+                filtered.append(str(date))
+    for date, rows in picks.items():
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            code = row.get("code")
+            if not code:
+                continue
+            try:
+                buy = be._raw_buy_price(code, date)
+                bars = (be._lc5_days(code) or {}).get(date)
+                score = idx["env_score"].get(date)
+                width = idx["width10"].get(date)
+                if not buy or not bars:
+                    row["branchS6"] = "数据不足"
+                    continue
+                sp, reason = be._bplus_sell(bars, buy, bool(score is not None and score >= 2),
+                                            width, code, 2, "s6", score)
+                if sp is None:
+                    row["branchS6"] = "数据不足"
+                    continue
+                row["sellS6"] = round(sp, 3)
+                row["pnlS6"] = round((sp / buy - 1) * 100, 2)
+                row["branchS6"] = reason
+            except BaseException:
+                row["branchS6"] = "数据不足"
+    if strategy == "TPO_M5_PLUS":
+        payload["filteredDates"] = filtered
+    return payload
+
+
 def get_picks(strategy, refresh=False):
     if not refresh and strategy in _PICKS_CACHE:
         return _PICKS_CACHE[strategy]
@@ -528,6 +666,23 @@ def get_picks(strategy, refresh=False):
         payload["elapsedMs"] = int((time.time() - started) * 1000)
         # 包装层修正：有 STRATEGY 回测明细的日期不能被候选池逻辑吞掉（2026-11 等）
         _enrich_picks_detail(payload, strategy)
+        _enrich_picks_s6(payload, strategy)
+        if strategy == "TPO_M5_PLUS":
+            # PLUS 的 T/T-1 窗口必须与 TPO_M5 同口径（同一 1D 窗口计算），
+            # 不能回退到最近非空策略文件，否则 prev/T 会停留在旧名单日期。
+            try:
+                base = _PICKS_CACHE.get("TPO_M5")
+                if base is None and BD is not None:
+                    base = BD.get_strategy_pick("TPO_M5") or {}
+                tw = ((base or {}).get("tpoWindow") or {})
+                if tw:
+                    payload["tpoWindow"] = {
+                        "today": tw.get("today"), "prev": tw.get("prev"),
+                        "T": list(tw.get("T") or []), "TM1": list(tw.get("TM1") or []),
+                        "source": "1D_window",
+                    }
+            except BaseException:
+                traceback.print_exc()
         _add_pick_months(payload)
         _PICKS_CACHE[strategy] = payload
         print(f"[picks] {strategy} ready in {payload['elapsedMs']} ms "
@@ -738,6 +893,486 @@ def _bar_ymd(v):
     return (m.group(1) + m.group(2) + m.group(3)) if m else ""
 
 
+_JGD_CACHE = {"mtime": -1.0, "payload": None}
+
+
+_JGD_DAILY_CACHE = {}
+
+
+def _jgd_daily(code):
+    """JGD 6 位代码 -> 1D 日线 {日期: {open,high,low,close,prevClose,pct}}（缓存）。"""
+    code = str(code or '').upper()
+    if code in _JGD_DAILY_CACHE:
+        return _JGD_DAILY_CACHE[code]
+    full = code if '.' in code else (
+        code + '.SH' if (code[:1] in ('6', '9')) else (code + '.BJ' if code[:1] in ('4', '8') else code + '.SZ'))
+    path = os.path.join(AIDATA_DIR, '1D', full)
+    out = {}
+    if os.path.isfile(path):
+        prev = None
+        for line in _read_text_auto(path).splitlines():
+            parts = line.strip().split('|')
+            if len(parts) < 5:
+                continue
+            d = parts[0].strip()[:8]
+            if len(d) != 8 or not d.isdigit():
+                continue
+            try:
+                o, h, l, c = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+            except (TypeError, ValueError):
+                continue
+            out[d] = {
+                'open': o, 'high': h, 'low': l, 'close': c, 'prevClose': prev,
+                'pct': ((c / prev - 1) * 100.0) if prev else None,
+            }
+            prev = c
+    _JGD_DAILY_CACHE[code] = out
+    return out
+
+
+def get_jgd(refresh=False):
+    """解析 AIData/JGD/交割单.xlsx：实际成交、FIFO 回合、指标与图表数据（毛收益）。"""
+    path = os.path.join(AIDATA_DIR, "JGD", "交割单.xlsx")
+    try:
+        mtime = os.path.getmtime(path) if os.path.isfile(path) else -1.0
+    except OSError:
+        mtime = -1.0
+    if mtime < 0:
+        return {"ok": False, "error": "AIData/JGD/交割单.xlsx 不存在", "available": False}
+    if not refresh and _JGD_CACHE.get("payload") is not None and _JGD_CACHE.get("mtime") == mtime:
+        return _JGD_CACHE["payload"]
+    try:
+        import openpyxl
+    except BaseException as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"openpyxl 不可用: {exc}", "available": False}
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        ws = wb[wb.sheetnames[0]]
+        rows = list(ws.iter_rows(values_only=True))
+        wb.close()
+    except BaseException as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"xlsx 解析失败: {exc}", "available": False}
+    if not rows:
+        return {"ok": False, "error": "xlsx 无数据", "available": False}
+
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def txt(v):
+        return "" if v is None else str(v).strip()
+
+    def ymd(v):
+        if isinstance(v, _dt.datetime):
+            return v.strftime("%Y%m%d")
+        if isinstance(v, _dt.date):
+            return v.strftime("%Y%m%d")
+        d = txt(v).replace("-", "").split(" ")[0]
+        return d[:8] if d[:8].isdigit() else ""
+
+    def hms(v):
+        if isinstance(v, _dt.datetime):
+            return v.strftime("%H:%M:%S")
+        if isinstance(v, _dt.time):
+            return v.strftime("%H:%M:%S")
+        t = txt(v)
+        return t[:8] if ":" in t else ""
+
+    data = rows[1:]
+    actual = []
+    cancel_count = 0
+    waste_count = 0
+    for seq, r in enumerate(data):
+        if not r or len(r) < 11:
+            continue
+        op = txt(r[4])
+        remark = txt(r[5])
+        if remark == "已撤":
+            cancel_count += 1
+        if remark == "废单":
+            waste_count += 1
+        qty = num(r[7])
+        if not op.startswith("证券") or qty <= 0 or remark not in ("已成", "部撤"):
+            continue
+        side = "买" if op.endswith("买入") else ("卖" if op.endswith("卖出") else "")
+        if not side:
+            continue
+        price = num(r[10]) or num(r[8])
+        actual.append({
+            "date": ymd(r[0]), "time": hms(r[1]), "code": txt(r[2]).upper(),
+            "name": txt(r[3]), "side": side, "qty": qty, "price": price,
+            "_seq": seq,
+        })
+    actual.sort(key=lambda x: (x["date"], x["time"], x["_seq"]))
+    for t in actual:
+        t.pop("_seq", None)
+
+    def day_num(d):
+        try:
+            return (_dt.datetime.strptime(d, "%Y%m%d")).date()
+        except (TypeError, ValueError):
+            return None
+
+    lots = {}
+    rounds = []
+    for tr in actual:
+        code = tr["code"]
+        if tr["side"] == "买":
+            existing = lots.get(code) or []
+            add = ""
+            if existing:
+                tot = sum(float(x["qty"]) for x in existing)
+                avg = sum(float(x["qty"]) * float(x["price"]) for x in existing) / tot if tot else 0
+                add = "摊平" if (avg and tr["price"] < avg) else "加仓"
+            lots.setdefault(code, []).append({
+                "qty": tr["qty"], "price": tr["price"], "date": tr["date"],
+                "time": tr["time"], "add": add,
+            })
+            continue
+        remain = tr["qty"]
+        while remain > 0 and lots.get(code):
+            lot = lots[code][0]
+            take = min(remain, lot["qty"])
+            lot["qty"] -= take
+            remain -= take
+            if lot["qty"] <= 0:
+                lots[code].pop(0)
+            bp = float(lot["price"] or 0)
+            sp = float(tr["price"] or 0)
+            pnl = (sp - bp) * take
+            pct = ((sp / bp - 1) * 100.0) if bp else 0.0
+            d0, d1 = day_num(lot["date"]), day_num(tr["date"])
+            hold = (d1 - d0).days if (d0 and d1) else None
+            rounds.append({
+                "id": len(rounds) + 1, "code": code, "name": tr["name"],
+                "buyDate": lot["date"], "buyTime": lot.get("time", ""), "buyAdd": lot.get("add", ""),
+                "buyPrice": round(bp, 3),
+                "sellDate": tr["date"], "sellTime": tr["time"], "sellPrice": round(sp, 3),
+                "qty": take, "pnl": round(pnl, 2), "pct": round(pct, 2),
+                "holdDays": hold, "month": tr["date"][:6],
+            })
+    rounds.sort(key=lambda x: (x["sellDate"], x["sellTime"], x["id"]))
+    wins = [r for r in rounds if r["pnl"] > 0]
+    losses = [r for r in rounds if r["pnl"] < 0]
+    gross_win = sum(r["pnl"] for r in wins)
+    gross_loss = -sum(r["pnl"] for r in losses)
+    total_pnl = sum(r["pnl"] for r in rounds)
+    avg_win = gross_win / len(wins) if wins else 0.0
+    avg_loss = gross_loss / len(losses) if losses else 0.0
+    # 累计曲线 + 最大回撤（按回合实现盈亏）
+    curve = []
+    cum = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    dd_peak = 0.0
+    dd_trough = 0.0
+    for r in rounds:
+        cum += r["pnl"]
+        if cum > peak:
+            peak = cum
+        dd = peak - cum
+        if dd > max_dd:
+            max_dd, dd_peak, dd_trough = dd, peak, cum
+        curve.append({"date": r["sellDate"], "cum": round(cum, 2), "pnl": r["pnl"], "id": r["id"]})
+    # 月度
+    months = {}
+    for tr in actual:
+        m = tr["date"][:6]
+        g = months.setdefault(m, {"month": m, "pnl": 0.0, "tradeCount": 0, "roundCount": 0,
+                                  "wins": 0, "losses": 0, "buyCount": 0, "sellCount": 0})
+        g["tradeCount"] += 1
+        if tr["side"] == "买":
+            g["buyCount"] += 1
+        else:
+            g["sellCount"] += 1
+    for r in rounds:
+        m = r["month"]
+        g = months.setdefault(m, {"month": m, "pnl": 0.0, "tradeCount": 0, "roundCount": 0,
+                                  "wins": 0, "losses": 0, "buyCount": 0, "sellCount": 0})
+        g["pnl"] += r["pnl"]
+        g["roundCount"] += 1
+        if r["pnl"] > 0:
+            g["wins"] += 1
+        elif r["pnl"] < 0:
+            g["losses"] += 1
+    monthly = []
+    for m in sorted(months):
+        g = months[m]
+        n = g["roundCount"] or g["tradeCount"]
+        monthly.append({
+            "month": m, "label": f"{m[:4]}-{m[4:6]}", "pnl": round(g["pnl"], 2),
+            "tradeCount": g["tradeCount"], "roundCount": g["roundCount"],
+            "buyCount": g["buyCount"], "sellCount": g["sellCount"],
+            "winRate": round(g["wins"] / n * 100, 2) if n else 0.0,
+        })
+    # 直方图（按回合收益率分组）
+    edges = [(-1e9, -10, "≤-10%"), (-10, -5, "-10~-5%"), (-5, -3, "-5~-3%"),
+             (-3, -1, "-3~-1%"), (-1, 0, "-1~0%"), (0, 1, "0~1%"),
+             (1, 3, "1~3%"), (3, 5, "3~5%"), (5, 10, "5~10%"), (10, 1e9, ">10%")]
+    histogram = []
+    for lo, hi, label in edges:
+        n = sum(1 for r in rounds if (r["pct"] > lo and r["pct"] <= hi) if lo != -1e9 or True)
+        if lo == -1e9:
+            n = sum(1 for r in rounds if r["pct"] <= hi)
+        histogram.append({"label": label, "count": n})
+    # 个股归因
+    stock = {}
+    for r in rounds:
+        g = stock.setdefault(r["code"], {"code": r["code"], "name": r["name"], "pnl": 0.0, "count": 0})
+        g["pnl"] += r["pnl"]
+        g["count"] += 1
+    by_stock = sorted(stock.values(), key=lambda x: x["pnl"], reverse=True)
+    for g in by_stock:
+        g["pnl"] = round(g["pnl"], 2)
+    top_wins = sorted(rounds, key=lambda x: x["pnl"], reverse=True)[:10]
+    top_losses = sorted(rounds, key=lambda x: x["pnl"])[:10]
+    win_rate = len(wins) / len(rounds) * 100 if rounds else 0.0
+    hold_vals = [r["holdDays"] for r in rounds if r["holdDays"] is not None]
+    avg_hold = sum(hold_vals) / len(hold_vals) if hold_vals else 0.0
+    profit_factor = gross_win / gross_loss if gross_loss else (999.0 if gross_win else 0.0)
+    # ---- 交易模式（规则化推断）----
+    repeat_count = {}
+    for r in rounds:
+        repeat_count[r["code"]] = repeat_count.get(r["code"], 0) + 1
+    for r in rounds:
+        r["repeat"] = repeat_count.get(r["code"], 0) >= 3
+        bt = str(r.get("buyTime") or "")
+        mins = None
+        try:
+            hh, mm = bt.split(":")[:2]
+            mins = int(hh) * 60 + int(mm)
+        except (TypeError, ValueError):
+            mins = None
+        if mins is None:
+            tb = "时点未知"
+        elif 9 * 60 + 25 <= mins < 9 * 60 + 35:
+            tb = "开盘"
+        elif mins < 10 * 60 + 30:
+            tb = "早盘"
+        elif mins < 11 * 60 + 31:
+            tb = "上午"
+        elif mins < 14 * 60:
+            tb = "午后"
+        elif mins < 14 * 60 + 30:
+            tb = "下午"
+        else:
+            tb = "尾盘"
+        day = _jgd_daily(r["code"]).get(r["buyDate"]) or {}
+        pc = day.get("prevClose")
+        pct = ((float(r["buyPrice"]) / float(pc) - 1) * 100.0) if pc else None
+        if pct is None:
+            band = "涨幅未知"
+        elif pct >= 9:
+            band = "打板"
+        elif pct >= 5:
+            band = "追涨"
+        elif pct >= 2:
+            band = "偏强"
+        elif pct >= -2:
+            band = "中性"
+        elif pct >= -5:
+            band = "低吸"
+        else:
+            band = "抄底"
+        hi, lo, bp = day.get("high"), day.get("low"), float(r["buyPrice"] or 0)
+        if hi is not None and lo is not None and hi > lo:
+            posv = (bp - lo) / (hi - lo)
+            pos = "追高" if posv > 0.8 else ("低吸" if posv < 0.2 else "中位")
+        else:
+            pos = "位置未知"
+        hd = r.get("holdDays")
+        if hd is None:
+            holdb = "持有未知"
+        elif hd <= 1:
+            holdb = "1天"
+        elif hd <= 3:
+            holdb = "2-3天"
+        elif hd <= 10:
+            holdb = "4-10天"
+        else:
+            holdb = ">10天"
+        parts = [tb, pos, band, holdb]
+        if str(r["code"]).startswith(("51", "15", "56", "58")):
+            parts.append("ETF")
+        if r.get("buyAdd"):
+            parts.append(r["buyAdd"])
+        if r.get("repeat"):
+            parts.append("重复")
+        r["pattern"] = "·".join(parts)
+        r["patternKey"] = "|".join(parts)
+        r["timeBucket"], r["dayBand"], r["posLabel"], r["holdBucket"] = tb, band, pos, holdb
+    pg = {}
+    for r in rounds:
+        g = pg.setdefault(r["patternKey"], {
+            "name": r["pattern"], "rounds": 0, "wins": 0, "losses": 0, "pnl": 0.0,
+            "grossWin": 0.0, "grossLoss": 0.0, "pctSum": 0.0, "holdSum": 0.0, "holdN": 0,
+            "maxLoss": 0.0, "codes": set(), "best": None, "worst": None,
+        })
+        g["rounds"] += 1
+        g["pnl"] += r["pnl"]
+        g["pctSum"] += r["pct"]
+        if r["pnl"] > 0:
+            g["wins"] += 1; g["grossWin"] += r["pnl"]
+        elif r["pnl"] < 0:
+            g["losses"] += 1; g["grossLoss"] += -r["pnl"]
+        g["maxLoss"] = min(g["maxLoss"], r["pnl"])
+        if g["best"] is None or r["pnl"] > g["best"]["pnl"]:
+            g["best"] = r
+        if g["worst"] is None or r["pnl"] < g["worst"]["pnl"]:
+            g["worst"] = r
+        if r.get("holdDays") is not None:
+            g["holdSum"] += r["holdDays"]; g["holdN"] += 1
+        g["codes"].add(r["code"])
+    patterns = []
+    for g in pg.values():
+        n = g["rounds"]
+        pf = g["grossWin"] / g["grossLoss"] if g["grossLoss"] else (999.0 if g["grossWin"] else 0.0)
+        patterns.append({
+            "name": g["name"], "rounds": n,
+            "winRate": round(g["wins"] / n * 100, 2) if n else 0.0,
+            "avgPct": round(g["pctSum"] / n, 3) if n else 0.0,
+            "pnl": round(g["pnl"], 2),
+            "profitFactor": round(pf, 2),
+            "avgHold": round(g["holdSum"] / g["holdN"], 2) if g["holdN"] else None,
+            "maxLoss": round(g["maxLoss"], 2),
+            "stockCount": len(g["codes"]),
+            "best": g["best"], "worst": g["worst"],
+        })
+    patterns.sort(key=lambda x: x["pnl"], reverse=True)
+    eligible = [x for x in patterns if x["rounds"] >= 3]
+    known = [x for x in eligible if "未知" not in x["name"]]
+    good_patterns = sorted([x for x in known if x["pnl"] > 0], key=lambda x: x["pnl"], reverse=True)[:3]
+    if len(good_patterns) < 3:
+        extra = [x for x in sorted([x for x in eligible if x["pnl"] > 0], key=lambda x: x["pnl"], reverse=True)
+                 if x not in good_patterns]
+        good_patterns.extend(extra[:3 - len(good_patterns)])
+    bad_patterns = sorted([x for x in known if x["pnl"] < 0], key=lambda x: x["pnl"])[:3]
+    if len(bad_patterns) < 3:
+        extra = [x for x in sorted([x for x in eligible if x["pnl"] < 0], key=lambda x: x["pnl"])
+                 if x not in bad_patterns]
+        bad_patterns.extend(extra[:3 - len(bad_patterns)])
+    for x in good_patterns + bad_patterns:
+        ev = (f"{x['rounds']}回合 · 胜率{x['winRate']:.1f}% · 平均{x['avgPct']:+.2f}% · "
+              f"累计{x['pnl']:+.2f}元 · 平均持有{x['avgHold'] if x['avgHold'] is not None else '—'}天")
+        b = x.get("best") or {}
+        w = x.get("worst") or {}
+        if b.get("code"):
+            ev += f"；最佳 {b['code']} {b.get('name', '')} {b['buyDate']}→{b['sellDate']} {b['pnl']:+.2f}元"
+        if w.get("code"):
+            ev += f"；最差 {w['code']} {w.get('name', '')} {w['buyDate']}→{w['sellDate']} {w['pnl']:+.2f}元"
+        x["evidence"] = ev
+    # 模式诊断
+    diagnosis = []
+    def agg(field, val):
+        rs = [r for r in rounds if r.get(field) == val]
+        pnl = sum(r["pnl"] for r in rs)
+        wr = (sum(1 for r in rs if r["pnl"] > 0) / len(rs) * 100) if rs else 0
+        return len(rs), pnl, wr
+
+    n_add, pnl_add, wr_add = agg("buyAdd", "摊平")
+    n_jia, pnl_jia, wr_jia = agg("buyAdd", "加仓")
+    if n_add >= 3 and pnl_add < 0:
+        diagnosis.append(f"摊平/补仓模式：{n_add}回合 累计{pnl_add:+.2f}元、胜率{wr_add:.1f}%，"
+                         f"差于加仓模式（{n_jia}回合 {pnl_jia:+.2f}元/胜率{wr_jia:.1f}%），说明亏损加仓在放大回撤。")
+    n_chase, pnl_chase, wr_chase = agg("posLabel", "追高")
+    n_bid, pnl_bid, wr_bid = agg("posLabel", "低吸")
+    if n_chase >= 3:
+        diagnosis.append(f"追高买入：{n_chase}回合 累计{pnl_chase:+.2f}元、胜率{wr_chase:.1f}%；"
+                         f"低吸模式 {n_bid}回合 {pnl_bid:+.2f}元/胜率{wr_bid:.1f}%，买点位置是主要差异。")
+    n_long, pnl_long, wr_long = agg("holdBucket", ">10天")
+    n_short, pnl_short, wr_short = agg("holdBucket", "1天")
+    if n_long >= 3 and pnl_long < 0:
+        diagnosis.append(f"持有过长：>10天模式 {n_long}回合 累计{pnl_long:+.2f}元；"
+                         f"1天模式 {n_short}回合 {pnl_short:+.2f}元，长持未带来补偿。")
+    loss_pct_vals = [r["pct"] for r in rounds if r["pnl"] < 0]
+    avg_loss_pct = sum(loss_pct_vals) / len(loss_pct_vals) if loss_pct_vals else 0
+    if profit_factor < 1.2:
+        diagnosis.append(f"卖出纪律：盈利因子 {profit_factor:.2f}、平均亏损 {avg_loss_pct:.2f}%，"
+                         f"最大单笔亏 {min((r['pnl'] for r in rounds), default=0):+.2f}元，亏损单需要更早止损。")
+    hold_stats = {}
+    for r in rounds:
+        hb = r.get("holdBucket") or "持有未知"
+        st = hold_stats.setdefault(hb, {"n": 0, "pnl": 0.0, "win": 0})
+        st["n"] += 1; st["pnl"] += r["pnl"]
+        if r["pnl"] > 0: st["win"] += 1
+    if hold_stats:
+        hb_best = max(hold_stats.items(), key=lambda kv: kv[1]["pnl"])
+        hb_worst = min(hold_stats.items(), key=lambda kv: kv[1]["pnl"])
+        diagnosis.append(f"持有期：{hb_best[0]} {hb_best[1]['n']}回合 {hb_best[1]['pnl']:+.2f}元；"
+                         f"{hb_worst[0]} {hb_worst[1]['n']}回合 {hb_worst[1]['pnl']:+.2f}元，"
+                         f"长持/短持需要按模式分层而不是一刀切。")
+    if len(diagnosis) < 3:
+        diagnosis.append(f"模式样本共 {len(patterns)} 类；{len([p for p in patterns if p['rounds'] >= 3])} 类达到3回合以上，"
+                         f"整体胜率 {win_rate:.1f}%、盈亏比 {avg_win / avg_loss if avg_loss else 0:.2f}。")
+    pattern_suggestions = [
+        "优先只做「低吸/中位 + 尾盘/早盘」且统计为正的模式，减少追高与打板后的被动持有。",
+        "禁止在亏损仓位上继续摊平；需要补仓时等模式重新出现右侧确认，并限制单票最大仓位。",
+        "持有超过4天仍无盈利的模式降低优先级，按时间止损而不是无限等待。",
+        "对盈利模式固定止盈/移动止损，避免小赚大亏；对亏损单严格执行 -5% 纪律。",
+        "同股重复交易先核对是否属于同一模式；重复次数多但累计为负的股票直接降权。",
+    ]
+    evidence_good = [f"{p['name']}：{p['evidence']}" for p in good_patterns]
+    evidence_bad = [f"{p['name']}：{p['evidence']}" for p in bad_patterns]
+
+    total_orders = len(data)
+    cancel_ratio = (cancel_count + waste_count) / total_orders * 100 if total_orders else 0.0
+    # 自动分析
+    report = []
+    if by_stock:
+        best, worst = by_stock[0], by_stock[-1]
+        report.append(f"归因：{best['name']}({best['code']}) 贡献最高 {best['pnl']:+.2f} 元；"
+                      f"{worst['name']}({worst['code']}) 拖累 {worst['pnl']:+.2f} 元。")
+    report.append(f"胜率 {win_rate:.1f}%，盈亏比 {avg_win / avg_loss if avg_loss else 0:.2f}，"
+                  f"盈利因子 {profit_factor:.2f}；累计实现盈亏 {total_pnl:+.2f} 元（毛收益）。")
+    freq = len(rounds) / len(monthly) if monthly else 0
+    report.append(f"频率：{len(actual)} 笔成交、{len(rounds)} 个回合，覆盖 {len(monthly)} 个月，"
+                  f"月均 {freq:.1f} 个回合，平均持有 {avg_hold:.1f} 天。")
+    report.append(f"撤单/废单：撤单 {cancel_count} 次、废单 {waste_count} 次，"
+                  f"占全部委托 {cancel_ratio:.1f}%；最大回撤 {max_dd:.2f} 元。")
+    suggestions = []
+    if win_rate < 50:
+        suggestions.append("胜率低于 50%，优先收紧进场条件（减少弱势环境追高），并保留强势主线仓位。")
+    if profit_factor < 1.2 or (avg_loss and avg_win / avg_loss < 1.2):
+        suggestions.append("盈亏比偏低，建议严格执行 -5% 止损，盈利单分批止盈，避免小赚大亏。")
+    if cancel_ratio > 15:
+        suggestions.append("撤单占比较高，检查挂单价格与成交节奏，减少无效委托与滑点。")
+    if by_stock and by_stock[-1]["pnl"] < 0:
+        suggestions.append(f"亏损集中于 {by_stock[-1]['name']} 等标的，建议降低单票暴露、增加行业分散。")
+    if max_dd > 0:
+        suggestions.append("按最大回撤设置账户级风控线，连续亏损时降低仓位而不是加大逆势交易。")
+    report.append("建议：" + " ".join(suggestions[:5]))
+    payload = {
+        "ok": True, "available": True, "generatedAt": int(time.time()), "mtime": mtime,
+        "file": path, "source": "AIData/JGD/交割单.xlsx",
+        "summary": {
+            "tradeCount": len(actual), "buyCount": sum(1 for t in actual if t["side"] == "买"),
+            "sellCount": sum(1 for t in actual if t["side"] == "卖"),
+            "roundCount": len(rounds), "winCount": len(wins), "lossCount": len(losses),
+            "winRate": round(win_rate, 2), "profitFactor": round(profit_factor, 2),
+            "avgWin": round(avg_win, 2), "avgLoss": round(avg_loss, 2),
+            "maxWin": round(max((r["pnl"] for r in rounds), default=0), 2),
+            "maxLoss": round(min((r["pnl"] for r in rounds), default=0), 2),
+            "totalPnl": round(total_pnl, 2), "maxDrawdown": round(max_dd, 2),
+            "avgHoldDays": round(avg_hold, 1),
+            "cancelCount": cancel_count, "wasteCount": waste_count,
+            "totalOrders": total_orders, "cancelRatio": round(cancel_ratio, 2),
+            "gross": True,
+        },
+        "monthly": monthly, "curve": curve, "histogram": histogram,
+        "rounds": rounds, "trades": actual,
+        "topWins": top_wins, "topLosses": top_losses, "byStock": by_stock[:15],
+        "report": report, "suggestions": pattern_suggestions[:5],
+        "patterns": patterns, "goodPatterns": good_patterns, "badPatterns": bad_patterns,
+        "goodEvidence": evidence_good, "badEvidence": evidence_bad,
+        "diagnosis": diagnosis[:5], "patternNote": "规则化推断（时点/涨幅/区间位置/持有期/加减仓/重复）",
+    }
+    _JGD_CACHE["mtime"] = mtime
+    _JGD_CACHE["payload"] = payload
+    return payload
+
+
 def get_kline(code, period, count, end=None):
     end = str(end or "").replace("-", "")[:8]
     key = (code, period, count, end)
@@ -768,7 +1403,7 @@ def get_kline(code, period, count, end=None):
             _KL_CACHE[key] = (now, payload)
             return payload
     else:
-        if not _daily_file(code):
+        if not _period_file(code, period) and not _daily_file(code):
             reason = "本地 1D/INDEX 数据集无该股"
             payload.update({"ok": False, "exists": False, "reason": reason, "message": reason})
             _KL_CACHE[key] = (now, payload)
@@ -797,10 +1432,15 @@ def get_kline(code, period, count, end=None):
             bars = _merge_bars(BD.load_kline(code, "30m"))
         elif period == "60m":
             bars = _resample_by_local_day(_merge_bars(BD.load_kline(code, "5m")), 12)
-        elif period == "1w":
-            bars = _resample_calendar(_merge_bars(BD.load_kline(code, "1d")), "week")
-        elif period == "1mo":
-            bars = _resample_calendar(_merge_bars(BD.load_kline(code, "1d")), "month")
+        elif period in ("1w", "1mo"):
+            pf = _period_file(code, period)
+            if pf:
+                bars = _read_pipe_bars(pf)
+                payload["source"] = "1W" if period == "1w" else "1MONTH"
+            elif period == "1w":
+                bars = _resample_calendar(_merge_bars(BD.load_kline(code, "1d")), "week")
+            else:
+                bars = _resample_calendar(_merge_bars(BD.load_kline(code, "1d")), "month")
         else:
             bars = []
     except BaseException as exc:  # noqa: BLE001
@@ -1040,6 +1680,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                                                pick_mode=pick_mode, refresh=refresh,
                                                sell_mode=sell_mode, env_mode=env_mode,
                                                width_mode=width_mode))
+            return
+        if path == "/api/jgd":
+            refresh = (_q1(query, "refresh") or "") in ("1", "true", "yes")
+            self._send_json(get_jgd(refresh=refresh))
             return
         if path == "/api/index-series":
             codes = _q1(query, "codes") or ""

@@ -2,9 +2,9 @@
  * tqcenter 快照 2s 轮询；K 线数据来自 /api/realtime/kline（TDX vipdoc lc5 + 日线 MA）。
  * 只做行情与判断，不接 miniQMT、不下单。
  */
-import { h, clear, fmt, pct, n, toast, modalConfirm } from '../util.js?v=20261106ah';
-import { API } from '../api.js?v=20261106ah';
-import { RealtimeDualChart } from '../realtime_dual.js?v=20261106ah';
+import { h, clear, fmt, pct, n, toast, modalConfirm } from '../util.js?v=20261106bd';
+import { API } from '../api.js?v=20261106bd';
+import { RealtimeDualChart } from '../realtime_dual.js?v=20261106bd';
 
 const REFRESH_MS = 2000;
 const KLINE_REFRESH_MS = 15000;
@@ -297,6 +297,7 @@ export class RealtimeView {
     const sellPlan = (d && d.nextDay && d.nextDay.sellPlan) || strategy.sellPlan || {};
 
     const headChips = [h('span', { class: 'chip dim' }, `${strategy.name || 'TPO_M5'} · 文件 ${strategy.fileDateLabel || '—'}`)];
+    headChips.push(h('span', { class: 'chip ok', title: 'UI 默认策略' }, '默认策略：TPO_M5+'));
     if (nd.source === 'preclose') {
       headChips.push(h('span', { class: 'chip warn', title: nd.label || '' }, '14:45 预生成（尾盘买入用）'));
     } else if (nd.available) {
@@ -335,6 +336,12 @@ export class RealtimeView {
         h('b', {}, `${fp.code} ${fp.name || ''}`),
         h('span', { class: 'fp-price' }, `买入价 ${fp.buyPrice == null ? '—' : fmt(fp.buyPrice, 2)}`),
         fp.marketValue != null ? h('span', { class: 'muted' }, `市值 ${fmt(fp.marketValue / 1e8, 2)} 亿`) : null));
+      }
+      const plus = d.strategyPlus;
+      if (plus && plus.available && Array.isArray(plus.buyList) && plus.buyList.length) {
+        this.strategyEl.appendChild(h('details', { class: 'rt-rule rt-plus' },
+          h('summary', {}, `TPO_M5+ 名单（${plus.buyList.length} 只${plus.firstPick && plus.firstPick.code ? ` · 首选 ${plus.firstPick.code}` : ''}）`),
+          h('div', { class: 'rt-plus-list' }, plus.buyList.map((x) => `${x.code} ${x.name || ''}`).join('、'))));
       }
     } else {
       this.strategyEl.appendChild(h('div', { class: 'rt-strategy-dates' },

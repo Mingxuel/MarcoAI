@@ -28,6 +28,9 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 PROFILE_DIR = os.path.join(ROOT, ".edge-profile")
 TOOLS_PYLIB = os.path.join(ROOT, ".tools", "pylib")
 DEBUG_DIR = os.path.join(ROOT, ".tools", "debug")
@@ -41,6 +44,8 @@ for _var in ("TEMP", "TMP", "TMPDIR"):
 
 URL_TMPL = "https://wenda.tdx.com.cn/site/wenda/stock_index.html?message={msg}"
 MSG_TMPL = "主板，{y}年{m}月{d}日涨停所有股"
+# 未登录时等待用户手动登录的秒数（单独计时，不计入导出动作的 10s）
+LOGIN_WAIT_DEFAULT = int(os.environ.get("EXPORT_LOGIN_WAIT", "300"))
 
 
 def _ensure_playwright() -> None:
@@ -281,9 +286,25 @@ def _export(day: dt.date, out_dir: str, login_wait: int, timeout: int, headless:
                 accept_downloads=True,
                 downloads_path=out_dir,
                 viewport={"width": 1440, "height": 900},
-                args=["--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"],
+                args=["--no-first-run", "--no-default-browser-check",
+                      "--disable-blink-features=AutomationControlled",
+                      "--disable-features=DownloadBubble,DownloadBubbleV2"],
             )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        export_common = None
+        diag = None
+        if attach:
+            try:
+                import export_common as _ec
+                export_common = _ec
+                diag = _ec.install_diagnostics(page)
+                _log(f"[下载] {_ec.set_download_behavior(browser, page, out_dir)}")
+                shim = _ec.inject_layer_shim(page)
+                if shim != "already":
+                    _log(f"[补丁] 页面缺少 layer.js（站点 404），已注入最小 shim：{shim}")
+            except Exception as exc:
+                _log(f"[提示] 导出增强初始化失败：{type(exc).__name__}: {exc}")
+
         try:
 
             def on_download(d) -> None:
@@ -300,10 +321,31 @@ def _export(day: dt.date, out_dir: str, login_wait: int, timeout: int, headless:
                 except Exception:
                     pass
 
-            used_msg = _load_table(page, day, timeout, login_wait)
+            used_msg = _load_table(page, day, timeout, min(max(10, login_wait), 30))
+            # 登录检测：未登录 → 在已打开的 Edge 窗口提示登录并等待（单独计时，不计入导出 10s）
+            if attach and export_common is not None:
+                logged, _login_info = export_common.login_state(page)
+                if not logged:
+                    wait_login = max(0, int(login_wait))
+                    _log(f"[登录] 未登录：已打开导出 Edge 窗口，请在窗口内点「登录/注册」登录"
+                         f"（最长等待 {wait_login}s，登录后自动继续导出）")
+                    deadline = time.time() + wait_login
+                    while time.time() < deadline:
+                        time.sleep(2)
+                        logged, _login_info = export_common.login_state(page)
+                        if logged:
+                            break
+                    if not logged:
+                        _log(f"[错误] 登录等待超时（{wait_login}s），本次导出失败")
+                        export_common.capture_diagnostics(page, "top-login-timeout", out_dir, diag)
+                        return 2
+                    _log("[登录] 登录成功，继续导出")
+                    used_msg = used_msg or _load_table(page, day, timeout, 20)
             if not used_msg:
                 _dump_debug(page, "no-table")
-                _log(f"[错误] 页面未出现数据表（{day}）：可能未登录、查询串不正确或当日无数据")
+                _log(f"[错误] 页面未出现数据表（{day}）：可能查询串不正确、网络异常或当日无数据")
+                if attach and export_common is not None:
+                    export_common.capture_diagnostics(page, "top-no-table", out_dir, diag)
                 return 2
 
             _log(f"[数据] 数据表已加载，查询串：{used_msg}")
@@ -314,28 +356,40 @@ def _export(day: dt.date, out_dir: str, login_wait: int, timeout: int, headless:
                 return 4
             _handle_export_popover(page)
 
+            download_timeout = 10
             path: str | None = None
-            deadline = time.time() + 120
-            while time.time() < deadline:
-                if downloads:
-                    d = downloads[-1]
-                    path = os.path.join(out_dir, d.suggested_filename)
-                    try:
-                        d.save_as(path)
-                    except Exception:
-                        path = _newest_xlsx(out_dir, started)
-                    break
-                time.sleep(1)
-
-            if path is None:
-                path = _newest_xlsx(out_dir, started)
+            if attach and export_common is not None:
+                path = export_common.wait_for_download(downloads, out_dir, started,
+                                                       timeout_s=download_timeout)
+            else:
+                deadline = time.time() + download_timeout
+                while time.time() < deadline:
+                    if downloads:
+                        d = downloads[-1]
+                        path = os.path.join(out_dir, d.suggested_filename)
+                        try:
+                            d.save_as(path)
+                        except Exception:
+                            path = _newest_xlsx(out_dir, started)
+                        break
+                    time.sleep(1)
+                if path is None:
+                    path = _newest_xlsx(out_dir, started)
 
             if not path or not os.path.exists(path):
-                _dump_debug(page, "no-download")
-                _log("[错误] 导出后没有找到下载的 xlsx 文件")
+                _log(f"[错误] 导出动作超时（{download_timeout}s 内没有触发下载）：可能登录失效、"
+                     f"页面 JS 报错（layer.js 404）或被站点限制")
+                if attach and export_common is not None:
+                    for err in (diag or {}).get("pageerrors", [])[-3:]:
+                        _log(f"[页面错误] {err}")
+                    for bad in (diag or {}).get("badResponses", [])[-3:]:
+                        _log(f"[资源错误] {bad.get('status')} {bad.get('url')}")
+                    export_common.capture_diagnostics(page, "top-no-download", out_dir, diag)
+                else:
+                    _dump_debug(page, "no-download")
                 return 4
 
-            _log(f"[下载] 文件：{path}  ({os.path.getsize(path)} 字节)")
+            _log(f"[下载] 文件：{path}  ({os.path.getsize(path)} 字节，导出动作 {round(time.time() - started, 1)}s)")
             ok, detail = _validate_xlsx(path)
             _log(f"[校验] {'通过' if ok else '失败'}：{detail}")
             if not ok:

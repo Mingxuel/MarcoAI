@@ -1,8 +1,8 @@
 /* 策略回测页：策略/买入/卖出三选择 + 8 指标卡 + 资金 K 线 + 月/季/年 + 收益分布 */
-import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106ah';
-import { API } from '../api.js?v=20261106ah';
-import { CapitalChart } from '../chart_adapter.js?v=20261106ah';
-import { ChartDrawings } from '../chart_drawings.js?v=20261106ah';
+import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106bd';
+import { API } from '../api.js?v=20261106bd';
+import { CapitalChart } from '../chart_adapter.js?v=20261106bd';
+import { ChartDrawings } from '../chart_drawings.js?v=20261106bd';
 
 const PICK_MODES = [
   { id: 'first', label: 'first · 当日候选第一只（单票）' },
@@ -147,7 +147,8 @@ export class BacktestView {
   constructor(root, ctx) {
     this.root = root;
     this.ctx = ctx;
-    this.strategy = (ctx.meta.strategies && ctx.meta.strategies[0]) || 'TPO_M5';
+    const stList = (ctx.meta && ctx.meta.strategies) || [];
+    this.strategy = stList.includes('TPO_M5_PLUS') ? 'TPO_M5_PLUS' : (stList[0] || 'TPO_M5');
     this.pickMode = 'first';
     this.sellMode = DEFAULT_SELL_MODE;
     this.maOn = { 5: true, 10: false, 20: false, 30: false, 60: false, 120: false };
@@ -186,10 +187,19 @@ export class BacktestView {
     this._renderControls();
   }
 
+  _updateStrategyNote() {
+    const sub = this.root && this.root.querySelector('.page-sub');
+    if (!sub) return;
+    const plus = this.strategy === 'TPO_M5_PLUS';
+    sub.textContent = plus
+      ? 'TPO_M5+ · T-1反抽≥3% 空仓 · 基准138 / 跳过41 · 与离线看板一致'
+      : '默认 B+ 新卖法（2026 起生效；此前回退现状） · 口径与离线看板一致';
+  }
+
   _renderControls() {
     clear(this.controlsEl);
-    const strategySel = h('select', { class: 'sel', onchange: () => { this.strategy = strategySel.value; this.load(); } });
-    for (const s of (this.ctx.meta.strategies || ['TPO_M5'])) strategySel.appendChild(h('option', { value: s }, s));
+    const strategySel = h('select', { class: 'sel', onchange: () => { this.strategy = strategySel.value; this._updateStrategyNote(); this.load(); } });
+    for (const s of (this.ctx.meta.strategies || ['TPO_M5'])) strategySel.appendChild(h('option', { value: s }, s === 'TPO_M5_PLUS' ? 'TPO_M5+' : s));
     strategySel.value = this.strategy;
     const pickSel = h('select', { class: 'sel', onchange: () => { this.pickMode = pickSel.value; this.load(); } });
     for (const m of PICK_MODES) pickSel.appendChild(h('option', { value: m.id }, m.label));
@@ -202,6 +212,7 @@ export class BacktestView {
     this.helpBtn = h('button', { class: 'btn btn-xs ghost bt-help-btn', title: '卖出方式详细说明', onclick: () => this._toggleSellHelp() }, '说明 ⓘ');
     this.controlsEl.appendChild(h('div', { class: 'ctl' }, h('span', {}, '卖出方式'), sellSel, this.helpBtn));
     this.controlsEl.appendChild(h('button', { class: 'btn btn-xs ghost', onclick: () => this.load(true) }, '刷新'));
+    this._updateStrategyNote();
   }
 
   _toggleSellHelp(force) {

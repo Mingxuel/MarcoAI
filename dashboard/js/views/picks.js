@@ -3,11 +3,11 @@
  * - 右侧 PickList（只负责渲染与交互）+ picksAdapter（数据来源可替换）
  * - 点列表行只联动左侧 K 线并标注 T-2/T-0，不跳页、不丢列表状态
  */
-import { h, clear, toast } from '../util.js?v=20261106ah';
-import { WorkspaceView } from './workspace.js?v=20261106ah';
-import { PickList } from '../components/pick_list.js?v=20261106ah';
-import { createDefaultPicksAdapter } from '../adapters/picks_adapter.js?v=20261106ah';
-import { API } from '../api.js?v=20261106ah';
+import { h, clear, toast } from '../util.js?v=20261106bd';
+import { WorkspaceView } from './workspace.js?v=20261106bd';
+import { PickList } from '../components/pick_list.js?v=20261106bd';
+import { createDefaultPicksAdapter } from '../adapters/picks_adapter.js?v=20261106bd';
+import { API } from '../api.js?v=20261106bd';
 
 const SPLIT_KEY = 'marco.dashboard.picksSplitPct';
 const DEFAULT_SPLIT = 65;   // 左 65% / 右 35%
@@ -60,6 +60,8 @@ export class PicksView {
     // 左侧：复用 K 线工作区
     this.leftWorkspace = new WorkspaceView(this.leftHost, this.ctx);
     this.leftWorkspace.pageKey = 'picks';
+    this.leftWorkspace.forceFour = true;
+    this.leftWorkspace.fixedPeriods = ['5m', '1d', '1w', '1mo'];
     this.leftWorkspace.mount();
 
     // 右侧：选股列表（组件 + 适配器）

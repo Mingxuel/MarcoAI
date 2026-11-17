@@ -1,12 +1,13 @@
 /* 应用入口：顶栏（数据状态/工作区/布局/联动）+ 三个视图的装配与快捷键 */
-import { API } from './api.js?v=20261106ah';
-import { Store, LAYOUTS } from './store.js?v=20261106ah';
-import { h, clear, fmtDate, toast, modalPrompt, modalConfirm, closePopover } from './util.js?v=20261106ah';
-import { WorkspaceView } from './views/workspace.js?v=20261106ah';
-import { BacktestView } from './views/backtest.js?v=20261106ah';
-import { PicksView } from './views/picks.js?v=20261106ah';
-import { RealtimeView } from './views/realtime.js?v=20261106ah';
-import { TrainingView } from './views/training.js?v=20261106ah';
+import { API } from './api.js?v=20261106bd';
+import { Store, LAYOUTS } from './store.js?v=20261106bd';
+import { h, clear, fmtDate, toast, modalPrompt, modalConfirm, closePopover } from './util.js?v=20261106bd';
+import { WorkspaceView } from './views/workspace.js?v=20261106bd';
+import { BacktestView } from './views/backtest.js?v=20261106bd';
+import { PicksView } from './views/picks.js?v=20261106bd';
+import { RealtimeView } from './views/realtime.js?v=20261106bd';
+import { TrainingView } from './views/training.js?v=20261106bd';
+import { JgdView } from './views/jgd.js?v=20261106bd';
 
 const state = {
   meta: null,
@@ -96,7 +97,7 @@ async function onRefreshMeta() {
 /* ---------------- view switching ---------------- */
 
 function switchView(name) {
-  if (!['realtime', 'backtest', 'picks', 'training'].includes(name)) return;
+  if (!['realtime', 'backtest', 'picks', 'training', 'jgd'].includes(name)) return;
   const prevName = state.view;
   if (prevName !== name) {
     const prev = state.views[prevName];
@@ -106,7 +107,7 @@ function switchView(name) {
   }
   state.view = name;
   document.querySelectorAll('#nav-tabs .tab').forEach((t) => t.classList.toggle('on', t.dataset.view === name));
-  for (const key of ['realtime', 'backtest', 'picks', 'training']) {
+  for (const key of ['realtime', 'backtest', 'picks', 'training', 'jgd']) {
     $('view-' + key).hidden = key !== name;
   }
   let v = state.views[name];
@@ -115,7 +116,8 @@ function switchView(name) {
     const C = name === 'workspace' ? WorkspaceView
       : name === 'backtest' ? BacktestView
         : name === 'picks' ? PicksView
-          : name === 'training' ? TrainingView : RealtimeView;
+          : name === 'training' ? TrainingView
+            : name === 'jgd' ? JgdView : RealtimeView;
     v = new C(root, ctx);
     state.views[name] = v;
   }

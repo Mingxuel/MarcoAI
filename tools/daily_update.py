@@ -10,8 +10,10 @@
   3. 指数/宽基 5m 全量导出 → AIData/INDEX_5M（回测用；失败只告警）。
   4. 一条龙更新（复用 Run.py 的现有逻辑）：UPDATE_ALL(最近12个月涨停股口径)。
      同花顺板块默认【自动更新】（--no-ths 可跳过）；Gitee 默认不上传（--with-git）。
-  5. 生成下一交易日 TPO_M5 名单 → AIData/NEXT_DAY/strategy.json（供新 UI「实时看盘」读取；失败不阻断）。
-  6. 重启新 UI 服务（dashboard_server，8765）。
+  5. 由日线聚合生成周线/月线 → AIData/1W、1MONTH（个股）与 INDEX_1W、INDEX_1MONTH（指数）。
+  6. 生成 TPO_M5+ 策略数据 → AIData/STRATEGY/TPO_M5_PLUS（TPO_M5 + T-1 (收-低)/低≥3% 过滤；失败不阻断）。
+  7. 生成下一交易日名单（默认策略 TPO_M5+）→ AIData/NEXT_DAY/strategy.json；另出 TPO_M5 对照 strategy_tpom5.json。
+  8. 重启新 UI 服务（dashboard_server，8765）。
 
 用法：
     python tools/daily_update.py --dry-run           # 只体检，不动数据
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import importlib.util
 import json
@@ -75,6 +78,14 @@ def _load_tool(name: str):
     assert spec and spec.loader
     spec.loader.exec_module(module)
     return module
+
+
+def _load_regular_tool(name: str):
+    """以标准模块名导入 tools/<name>.py（供 multiprocessing 子进程 spawn 反序列化函数）。"""
+    import importlib
+    if TOOLS not in sys.path:
+        sys.path.insert(0, TOOLS)
+    return importlib.import_module(name)
 
 
 def _xlsx_name(day: dt.date) -> str:
@@ -152,8 +163,18 @@ def ensure_browser(day: dt.date) -> tuple[bool, str]:
         return True, "调试端口已在线"
     if not os.path.exists(EDGE):
         return False, f"找不到 Edge：{EDGE}"
+    # 关掉下载确认/拦截（需在 Edge 未运行时写 profile）
+    try:
+        _load_tool("export_common").prepare_edge_profile_prefs()
+    except Exception:
+        pass
     msg = _xlsx_name(day).replace(".xlsx", "")
     url = f"https://wenda.tdx.com.cn/site/wenda/stock_index.html?message={urllib.parse.quote(msg)}"
+    download_args = []
+    try:
+        download_args = _load_tool("export_common").EDGE_DOWNLOAD_FEATURE_ARGS
+    except Exception:
+        pass
     subprocess.Popen([
         EDGE,
         "--remote-debugging-port=9333",
@@ -161,6 +182,7 @@ def ensure_browser(day: dt.date) -> tuple[bool, str]:
         f"--user-data-dir={EDGE_PROFILE}",
         "--no-first-run",
         "--no-default-browser-check",
+        *download_args,
         url,
     ])
     deadline = time.time() + CDP_WAIT
@@ -207,7 +229,59 @@ def verify_download(source: str, day: dt.date) -> tuple[bool, str]:
     return True, f"文件名与工作表日期校验通过（{sheet}）"
 
 
+def export_top_once(day: dt.date) -> dict:
+    """【单次尝试】网页导出涨停表 → 校验 → 归档 AIData/TOP_ORIGIN；失败返回 ok=False。
+
+    不含超时/重试（由 step_export / export_retry 包装）；供 export_job 子进程调用。
+    """
+    name = _xlsx_name(day)
+    source = os.path.join(DOWNLOADS, name)
+    target = os.path.join(TOP_ORIGIN, name)
+    os.makedirs(TOP_ORIGIN, exist_ok=True)
+
+    ok, note = ensure_browser(day)
+    if not ok:
+        return {"ok": False, "error": note}
+    log(f"[1/8] 浏览器：{note}")
+
+    login_wait = int(os.environ.get("EXPORT_LOGIN_WAIT", "300"))
+    tool = _load_tool("tdx_top_export")
+    try:
+        code = tool._export(day, DOWNLOADS, login_wait=login_wait, timeout=20, headless=False, attach=True)
+    finally:
+        close_note = close_browser()
+        log(f"[1/8] {close_note}")
+
+    if code != 0:
+        return {"ok": False, "error": f"导出脚本退出码 {code}（2=需登录，4=无下载）", "browser": close_note}
+    if not os.path.exists(source):
+        return {"ok": False, "error": "下载文件未找到（未触发下载或落盘位置异常）", "browser": close_note}
+
+    verify_ok, verify_note = verify_download(source, day)
+    log(f"[1/8] {verify_note}")
+    if not verify_ok:
+        return {"ok": False, "error": verify_note, "browser": close_note}
+
+    if os.path.exists(target):
+        if _sha256(source) == _sha256(target):
+            os.remove(source)
+            return {"ok": True, "note": "TOP_ORIGIN 已存在同内容文件，跳过",
+                    "path": target, "browser": close_note, "verify": verify_note}
+        backup = target + ".bak"
+        shutil.copy2(target, backup)
+        log(f"[1/8] 已备份旧文件 → {os.path.basename(backup)}")
+        os.remove(target)
+    shutil.move(source, target)
+    return {"ok": True, "path": target, "sha256": _sha256(target),
+            "browser": close_note, "verify": verify_note}
+
+
 def step_export(day: dt.date, dry_run: bool) -> dict:
+    """步骤 1：网页导出涨停表 → AIData/TOP_ORIGIN。
+
+    未登录时等待手动登录（≤300s，单独计时）；导出动作 10 秒超时；失败自动重试 1 次（共 2 次）；
+    两次失败 → 跳过并警告（不阻断后续）。
+    """
     name = _xlsx_name(day)
     source = os.path.join(DOWNLOADS, name)
     target = os.path.join(TOP_ORIGIN, name)
@@ -218,42 +292,29 @@ def step_export(day: dt.date, dry_run: bool) -> dict:
         return {"step": "export", "ok": True, "dry_run": True,
                 "note": f"将导出 {name}；Downloads 现有={'是' if exists else '否'}；"
                         f"TOP_ORIGIN 现有={'是' if os.path.exists(target) else '否'}；"
-                        f"导出后按固定文件名+工作表日期校验"}
+                        f"未登录时等待手动登录（≤300s，单独计时）；导出动作 10s 超时；"
+                        f"失败重试 1 次，两次失败则跳过"}
 
-    ok, note = ensure_browser(day)
-    if not ok:
-        return {"step": "export", "ok": False, "error": note}
-    log(f"[1/6] 浏览器：{note}")
-
-    tool = _load_tool("tdx_top_export")
-    try:
-        code = tool._export(day, DOWNLOADS, login_wait=180, timeout=60, headless=False, attach=True)
-    finally:
-        close_note = close_browser()
-        log(f"[1/6] {close_note}")
-
-    if code != 0:
-        return {"step": "export", "ok": False, "error": f"导出脚本退出码 {code}", "browser": close_note}
-    if not os.path.exists(source):
-        return {"step": "export", "ok": False, "error": "下载文件未找到", "browser": close_note}
-
-    verify_ok, verify_note = verify_download(source, day)
-    log(f"[1/6] {verify_note}")
-    if not verify_ok:
-        return {"step": "export", "ok": False, "error": verify_note, "browser": close_note}
-
-    if os.path.exists(target):
-        if _sha256(source) == _sha256(target):
-            os.remove(source)
-            return {"step": "export", "ok": True, "note": "TOP_ORIGIN 已存在同内容文件，跳过",
-                    "path": target, "browser": close_note, "verify": verify_note}
-        backup = target + ".bak"
-        shutil.copy2(target, backup)
-        log(f"[1/6] 已备份旧文件 → {os.path.basename(backup)}")
-        os.remove(target)
-    shutil.move(source, target)
-    return {"step": "export", "ok": True, "path": target, "sha256": _sha256(target),
-            "browser": close_note, "verify": verify_note}
+    retry = _load_tool("export_retry")
+    job = _load_regular_tool("export_job")
+    login_wait = int(os.environ.get("EXPORT_LOGIN_WAIT", "300"))
+    func = functools.partial(job.run_job, "top", day.isoformat())
+    # 超时口径：登录等待单独计时，导出动作 10s + 余量；未登录时最多等 login_wait 再走动作
+    wrapped = retry.run_with_timeout_retry(func, timeout=login_wait + 45, retries=2, label="涨停表导出")
+    attempts = wrapped.get("attempts") or []
+    for a in attempts:
+        state = "成功" if a.get("ok") else "失败"
+        extra = "" if a.get("ok") else f"：{a.get('error')}"
+        log(f"[1/8] 涨停表导出 第{a.get('n')}次 {state}（{a.get('elapsed')}s）{extra}")
+    if not wrapped.get("ok"):
+        log("[警告] ⚠ 涨停表网页导出失败，已跳过（其他步骤继续）")
+        return {"step": "export", "ok": False, "skipped": True,
+                "error": wrapped.get("error"), "attempts": attempts}
+    result = dict(wrapped.get("result") or {})
+    result.pop("kind", None)
+    result["step"] = "export"
+    result["attempts"] = attempts
+    return result
 
 
 # ---------------- 步骤 2：通达信本地数据 ----------------
@@ -291,16 +352,16 @@ def step_tdx(day: dt.date, skip: bool, dry_run: bool) -> dict:
         return {"step": "tdx", "ok": True, "dry_run": True, "fresh": fresh, "problems": problems}
     if skip:
         if not fresh:
-            log("[2/6] 通达信本地数据不是当日最新：请先手动执行「盘后数据下载」")
+            log("[2/8] 通达信本地数据不是当日最新：请先手动执行「盘后数据下载」")
             return {"step": "tdx", "ok": False, "needs_manual": True, "problems": problems,
                     "error": "通达信本地数据未到当日，请手动执行：选项 → 盘后数据下载（勾选日线+5分钟），然后重跑"}
-        log("[2/6] 通达信数据已就绪（用户手动下载），跳过自动刷新")
+        log("[2/8] 通达信数据已就绪（用户手动下载），跳过自动刷新")
         return {"step": "tdx", "ok": True, "skipped": True, "fresh": True}
     if fresh:
         return {"step": "tdx", "ok": True, "note": "本地数据已是当日最新"}
 
     # 先尝试官方代码接口（实测可能无效，仍保留尝试并如实校验）
-    log("[2/6] 本地数据未就绪，尝试 tqcenter.refresh_kline ...")
+    log("[2/8] 本地数据未就绪，尝试 tqcenter.refresh_kline ...")
     try:
         subprocess.run(
             [sys.executable, os.path.join(TOOLS, "tdx_refresh.py"),
@@ -309,7 +370,7 @@ def step_tdx(day: dt.date, skip: bool, dry_run: bool) -> dict:
             encoding="utf-8", errors="replace",
         )
     except Exception as exc:
-        log(f"[2/6] refresh_kline 调用异常：{type(exc).__name__}: {exc}")
+        log(f"[2/8] refresh_kline 调用异常：{type(exc).__name__}: {exc}")
 
     fresh, problems = tdx_is_fresh(day)
     if fresh:
@@ -327,7 +388,7 @@ def step_index_5m(dry_run: bool) -> dict:
     if dry_run:
         return {"step": "index_5m", "ok": True, "dry_run": True,
                 "note": "将把 AIData/INDEX_5M_CODES 里的指数/宽基/ETF 5m 全量导出（当前 17 个）"}
-    log("[3/6] 导出指数/宽基 5m 全量 → AIData/INDEX_5M ...")
+    log("[3/8] 导出指数/宽基 5m 全量 → AIData/INDEX_5M ...")
     try:
         proc = subprocess.run(
             [sys.executable, os.path.join(TOOLS, "export_index_5m.py")],
@@ -338,7 +399,7 @@ def step_index_5m(dry_run: bool) -> dict:
     tail = (proc.stdout or "").strip().splitlines()[-1:] or [""]
     if proc.returncode != 0:
         return {"step": "index_5m", "ok": False, "error": (proc.stderr or proc.stdout or "")[-500:]}
-    log(f"[3/6] {tail[0]}")
+    log(f"[3/8] {tail[0]}")
     return {"step": "index_5m", "ok": True, "note": tail[0]}
 
 
@@ -356,84 +417,177 @@ def step_pipeline(day: dt.date, months: int, with_ths: bool, with_git: bool, dry
         except Exception as exc:
             return {"step": "pipeline", "ok": False, "dry_run": True, "error": f"{type(exc).__name__}: {exc}"}
 
-    log(f"[4/6] 一条龙更新开始（scope=近{months}个月涨停股，含 5M 窗口下载）...")
+    log(f"[4/8] 一条龙更新开始（scope=近{months}个月涨停股，含 5M 窗口下载）...")
     started = time.time()
     sys.path.insert(0, ROOT)
     import Run as R
 
     scope = sorted(R._top_codes_in_period(months))
-    log(f"[4/6] 圈定股票 {len(scope)} 只")
+    log(f"[4/8] 圈定股票 {len(scope)} 只")
     R._do_update(scope_codes=scope, recent_days_5m=R._RECENT_DAYS_5M)
-    log(f"[4/6] 数据更新完成（{time.time() - started:.0f}s）")
+    log(f"[4/8] 数据更新完成（{time.time() - started:.0f}s）")
 
     if with_ths:
         try:
             res = R.CMD_UPDATE_THS("TPO_M5")
-            log(f"[4/6] 同花顺板块：{res}")
+            log(f"[4/8] 同花顺板块：{res}")
         except Exception as exc:
-            log(f"[4/6] 同花顺板块失败（不阻断）：{type(exc).__name__}: {exc}")
+            log(f"[4/8] 同花顺板块失败（不阻断）：{type(exc).__name__}: {exc}")
     else:
-        log("[4/6] 同花顺已跳过（--no-ths）")
+        log("[4/8] 同花顺已跳过（--no-ths）")
 
     if with_git:
         try:
             R._git_push("origin", commit_msg="chore: 每日自动更新 " + dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-            log("[4/6] 已上传 Gitee")
+            log("[4/8] 已上传 Gitee")
         except Exception as exc:
-            log(f"[4/6] Gitee 上传失败（不阻断）：{type(exc).__name__}: {exc}")
+            log(f"[4/8] Gitee 上传失败（不阻断）：{type(exc).__name__}: {exc}")
     else:
-        log("[4/6] Gitee 已暂时屏蔽（仓库约 1.9GB 超出配额；需要上传时加 --with-git）")
+        log("[4/8] Gitee 已暂时屏蔽（仓库约 1.9GB 超出配额；需要上传时加 --with-git）")
 
     return {"step": "pipeline", "ok": True, "duration_s": round(time.time() - started, 1)}
 
 
-# ---------------- 步骤 5：下一交易日策略 ----------------
-def step_next_day(day: dt.date, dry_run: bool) -> dict:
-    """生成下一交易日 TPO_M5 名单 → AIData/NEXT_DAY/strategy.json（供新 UI 实时看盘）。
-
-    子进程调用 tools/next_day_strategy.py；失败不阻断主流程，只在 summary 里标记。
-    """
-    out = os.path.join(AIDATA, "NEXT_DAY", "strategy.json")
+# ---------------- 步骤 5：生成周线/月线（日线聚合） ----------------
+def step_build_periods(dry_run: bool) -> dict:
+    """由 AIData/1D、AIData/INDEX 聚合生成周线/月线（子进程 tools/build_periods.py；失败不阻断）。"""
     if dry_run:
-        note = "将生成下一交易日 TPO_M5 名单（forTradeDate=下一交易日）→ AIData/NEXT_DAY/strategy.json"
-        log("[5/6] " + note)
-        return {"step": "next_day", "ok": True, "dry_run": True, "note": note}
-    log("[5/6] 生成下一交易日 TPO_M5 名单 ...")
+        note = "将由日线聚合周线/月线：AIData/1W、1MONTH（个股）+ INDEX_1W、INDEX_1MONTH（指数）"
+        log("[5/8] " + note)
+        return {"step": "periods", "ok": True, "dry_run": True, "note": note}
+    log("[5/8] 生成周线/月线（日线聚合）...")
     try:
         proc = subprocess.run(
-            [sys.executable, os.path.join(TOOLS, "next_day_strategy.py"),
-             "--buy-date", day.strftime("%Y%m%d")],
+            [sys.executable, os.path.join(TOOLS, "build_periods.py")],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
+        )
+    except Exception as exc:
+        return {"step": "periods", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    payload: dict | None = None
+    for line in reversed((proc.stdout or "").strip().splitlines()):
+        if line.startswith("PERIODS_JSON "):
+            try:
+                payload = json.loads(line[len("PERIODS_JSON "):])
+            except json.JSONDecodeError:
+                payload = None
+            break
+    if proc.returncode != 0 or not payload:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-500:]
+        return {"step": "periods", "ok": False, "error": f"生成器退出码 {proc.returncode}：{detail}"}
+    log(f"[5/8] 完成：写文件 {payload.get('files')} 个，行数 {payload.get('rows')}")
+    return {"step": "periods", "ok": True, "files": payload.get("files"),
+            "rows": payload.get("rows"), "elapsed": payload.get("elapsed")}
+
+
+# ---------------- 步骤 6：生成 TPO_M5+（T-1 反抽过滤） ----------------
+def step_strategy_plus(dry_run: bool) -> dict:
+    """在 UPDATE_STRATEGY_TPO_M5 之后生成 TPO_M5+ 策略数据（TPO_M5 + T-1 反抽过滤）。
+
+    规则：买入日 B 原始日线 (收盘-最低)/最低 >= 3% → 当日空仓；输出 AIData/STRATEGY/TPO_M5_PLUS。
+    子进程调用 tools/tpo_m5_plus.py；失败不阻断主流程，只在 summary 里标记。
+    """
+    if dry_run:
+        note = "将生成 TPO_M5+ 策略数据（TPO_M5 + T-1 (收-低)/低≥3% 过滤）→ AIData/STRATEGY/TPO_M5_PLUS"
+        log("[6/8] " + note)
+        return {"step": "strategy_plus", "ok": True, "dry_run": True, "note": note}
+    log("[6/8] 生成 TPO_M5+ 策略数据（T-1 反抽过滤）...")
+    try:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "tpo_m5_plus.py")],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
         )
     except Exception as exc:
-        return {"step": "next_day", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"step": "strategy_plus", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     payload: dict | None = None
     for line in reversed((proc.stdout or "").strip().splitlines()):
-        if line.startswith("NEXT_DAY_JSON "):
+        if line.startswith("TPO_M5_PLUS_JSON "):
             try:
-                payload = json.loads(line[len("NEXT_DAY_JSON "):])
+                payload = json.loads(line[len("TPO_M5_PLUS_JSON "):])
             except json.JSONDecodeError:
                 payload = None
             break
     if proc.returncode != 0 or not payload or not payload.get("ok"):
         detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-500:]
-        return {"step": "next_day", "ok": False,
+        return {"step": "strategy_plus", "ok": False,
                 "error": f"生成器退出码 {proc.returncode}：{detail}"}
+    log(f"[6/8] 已生成：{payload.get('total')} 个交易日（过滤空仓 {payload.get('skipCount')} 天，"
+        f"保留 {payload.get('keepCount')} 天）→ AIData/STRATEGY/TPO_M5_PLUS")
+    return {"step": "strategy_plus", "ok": True,
+            "total": payload.get("total"), "skipCount": payload.get("skipCount"),
+            "keepCount": payload.get("keepCount"), "dir": payload.get("dir")}
 
-    pick = payload.get("firstPick") or {}
-    log(f"[5/6] 已生成：forTradeDate={payload.get('forTradeDate')}，"
-        f"首选={pick.get('code', '空仓')} {pick.get('name', '')}，buyList={payload.get('buyListCount')} 只")
+
+# ---------------- 步骤 7：下一交易日名单（默认 TPO_M5+；另出 TPO_M5 对照） ----------------
+def step_next_day(day: dt.date, dry_run: bool) -> dict:
+    """生成下一交易日名单（默认策略 TPO_M5+）：主名单 strategy.json，另出 TPO_M5 对照 strategy_tpom5.json。
+
+    子进程调用 tools/next_day_strategy.py；失败不阻断主流程，只在 summary 里标记。
+    """
+    next_dir = os.path.join(AIDATA, "NEXT_DAY")
+    main_out = os.path.join(next_dir, "strategy.json")
+    ref_out = os.path.join(next_dir, "strategy_tpom5.json")
+    buy = day.strftime("%Y%m%d")
+    jobs = (
+        ("TPO_M5+", ["--buy-date", buy, "--strategy", "TPO_M5_PLUS", "--out", main_out]),
+        ("TPO_M5", ["--buy-date", buy, "--strategy", "TPO_M5", "--out", ref_out]),
+    )
+    if dry_run:
+        note = (f"将生成下一交易日名单（默认策略 TPO_M5+）：{main_out}（TPO_M5+，含 filter）"
+                f" 与 {ref_out}（TPO_M5 对照）")
+        log("[7/8] " + note)
+        return {"step": "next_day", "ok": True, "dry_run": True, "note": note}
+
+    log("[7/8] 生成下一交易日名单（默认策略：TPO_M5+；另出 TPO_M5 对照）...")
+    results: dict = {}
+    errors: list[str] = []
+    for label, extra in jobs:
+        try:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "next_day_strategy.py")] + extra,
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+            )
+        except Exception as exc:
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+            continue
+        payload: dict | None = None
+        for line in reversed((proc.stdout or "").strip().splitlines()):
+            if line.startswith("NEXT_DAY_JSON "):
+                try:
+                    payload = json.loads(line[len("NEXT_DAY_JSON "):])
+                except json.JSONDecodeError:
+                    payload = None
+                break
+        if proc.returncode != 0 or not payload or not payload.get("ok"):
+            detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-300:]
+            errors.append(f"{label} 退出码 {proc.returncode}: {detail}")
+            continue
+        pick = payload.get("firstPick") or {}
+        log(f"[7/8] {label}：forTradeDate={payload.get('forTradeDate')}，"
+            f"首选={pick.get('code', '空仓')} {pick.get('name', '')}，"
+            f"buyList={payload.get('buyListCount')} 只")
+        results[label] = payload
+
+    if errors:
+        return {"step": "next_day", "ok": False, "error": "；".join(errors), "results": results}
+    main_payload = results.get("TPO_M5+", {})
+    ref_payload = results.get("TPO_M5", {})
     return {"step": "next_day", "ok": True,
-            "forTradeDate": payload.get("forTradeDate"),
-            "firstPick": payload.get("firstPick"),
-            "buyListCount": payload.get("buyListCount"),
-            "candidatesCount": payload.get("candidatesCount"),
-            "env": payload.get("env"),
-            "out": payload.get("out", out)}
+            "strategy": "TPO_M5_PLUS",
+            "forTradeDate": main_payload.get("forTradeDate"),
+            "firstPick": main_payload.get("firstPick"),
+            "buyListCount": main_payload.get("buyListCount"),
+            "candidatesCount": main_payload.get("candidatesCount"),
+            "env": main_payload.get("env"),
+            "filter": main_payload.get("filter"),
+            "out": main_payload.get("out"),
+            "compare_tpom5": {"out": ref_payload.get("out"),
+                              "forTradeDate": ref_payload.get("forTradeDate"),
+                              "firstPick": ref_payload.get("firstPick"),
+                              "buyListCount": ref_payload.get("buyListCount")}}
 
 
-# ---------------- 步骤 6：重启新 UI 服务 ----------------
+# ---------------- 步骤 8：重启新 UI 服务 ----------------
 def step_restart_dashboard(dry_run: bool) -> dict:
     """数据更新完成后重启新 UI 服务（dashboard_server）；复用 tools/ui_server.py 的 restart_dashboard。
 
@@ -442,14 +596,14 @@ def step_restart_dashboard(dry_run: bool) -> dict:
     if dry_run:
         return {"step": "restart_ui", "ok": True, "dry_run": True,
                 "note": "将重启新 UI 服务（http://127.0.0.1:8765）"}
-    log("[6/6] 重启新 UI 服务（dashboard_server）...")
+    log("[8/8] 重启新 UI 服务（dashboard_server）...")
     tool = _load_tool("ui_server")
     result = tool.restart_dashboard(port=8765)
     old = result.get("oldPids") or []
     if old:
-        log(f"[6/6] 已停止旧服务进程 {old}")
+        log(f"[8/8] 已停止旧服务进程 {old}")
     if result.get("ok"):
-        log(f"[6/6] 新 UI 服务已就绪（PID {result.get('pid')}）")
+        log(f"[8/8] 新 UI 服务已就绪（PID {result.get('pid')}）")
         return {"step": "restart_ui", "ok": True, "pid": result.get("pid"),
                 "note": "新 UI 服务已重启并就绪"}
     return {"step": "restart_ui", "ok": False, "pid": result.get("pid"),
@@ -493,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
                      "started": dt.datetime.now().isoformat(timespec="seconds"), "steps": []}
     try:
         trading, note = check_trading_day(day)
-        log(f"[0/6] 交易日校验：{note}")
+        log(f"[0/8] 交易日校验：{note}")
         if trading is False:
             summary["skipped"] = "非交易日"
             summary["ok"] = True
@@ -533,14 +687,28 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 summary["steps"].append({"step": "pipeline", "skipped": True})
 
-            # 步骤 5：生成下一交易日策略（失败不阻断，只在 summary 里标记）
+            # 步骤 5：生成周线/月线（日线聚合；失败不阻断）
+            periods = step_build_periods(args.dry_run)
+            summary["steps"].append(periods)
+            if not periods.get("ok"):
+                summary.setdefault("warnings", []).append(
+                    "周线/月线生成失败：" + str(periods.get("error")))
+
+            # 步骤 6：生成 TPO_M5+（T-1 反抽过滤；失败不阻断）
+            plus = step_strategy_plus(args.dry_run)
+            summary["steps"].append(plus)
+            if not plus.get("ok"):
+                summary.setdefault("warnings", []).append(
+                    "TPO_M5+ 生成失败：" + str(plus.get("error")))
+
+            # 步骤 7：生成下一交易日名单（默认策略 TPO_M5+；另出 TPO_M5 对照；失败不阻断）
             next_day = step_next_day(day, args.dry_run)
             summary["steps"].append(next_day)
             if not next_day.get("ok"):
                 summary.setdefault("warnings", []).append(
                     "下一交易日策略生成失败：" + str(next_day.get("error")))
 
-            # 步骤 6：重启新 UI 服务，避免页面读取启动时的旧缓存
+            # 步骤 8：重启新 UI 服务，避免页面读取启动时的旧缓存
             ui = step_restart_dashboard(args.dry_run)
             summary["steps"].append(ui)
             if not ui.get("ok"):

@@ -1,9 +1,9 @@
 /* K 线工作区：1/2/4 布局、每面板独立周期/指标、股票联动 + 时间轴联动、交易标记 */
-import { h, clear, fmt, pct, chgClass, fmtBarTime, dateToTs, toast, openPopover, closePopover } from '../util.js?v=20261106ah';
-import { API } from '../api.js?v=20261106ah';
-import { KlineChart } from '../chart_adapter.js?v=20261106ah';
-import { ChartDrawings } from '../chart_drawings.js?v=20261106ah';
-import { AVAILABLE_PERIODS, INDICATORS, PERIODS, panelCount } from '../store.js?v=20261106ah';
+import { h, clear, fmt, pct, chgClass, fmtBarTime, dateToTs, toast, openPopover, closePopover } from '../util.js?v=20261106bd';
+import { API } from '../api.js?v=20261106bd';
+import { KlineChart } from '../chart_adapter.js?v=20261106bd';
+import { ChartDrawings } from '../chart_drawings.js?v=20261106bd';
+import { AVAILABLE_PERIODS, INDICATORS, PERIODS, panelCount } from '../store.js?v=20261106bd';
 
 const MA_PERIODS = [5, 10, 20, 30, 60, 120];
 const MA_COLORS = { 5: '#f5c518', 10: '#f472b6', 20: '#60a5fa', 30: '#34d399', 60: '#c084fc', 120: '#fb923c' };
@@ -27,7 +27,7 @@ function barYmdAny(t) {
   return m ? `${m[1]}${m[2]}${m[3]}` : '';
 }
 
-const COUNT_BY_PERIOD = { '1d': 320, '5m': 600, '15m': 600, '30m': 600 };
+const COUNT_BY_PERIOD = { '1d': 320, '1w': 400, '1mo': 120, '5m': 600, '15m': 600, '30m': 600 };
 const CODE_RE = /^\d{6}\.(SH|SZ|BJ)$/;
 
 function pad2(n) { return String(n).padStart(2, '0'); }
@@ -58,6 +58,7 @@ class Panel {
       onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); this._onSymbolCommit(); } },
     });
     this.nameEl = h('span', { class: 'ws-name' }, '—');
+    this.periodTag = h('span', { class: 'ws-period-tag' });
     this.periodSel = h('select', {
       class: 'sel ws-period', title: '本面板周期（周期始终独立，不受联动影响）',
       onchange: () => this.view.changePeriod(this.index, this.periodSel.value),
@@ -77,7 +78,7 @@ class Panel {
     this.priceBox = h('div', { class: 'ws-price' });
 
     this.rangeTag = h('span', { class: 'ws-range-tag', hidden: true });
-    const head = h('div', { class: 'ws-head' }, this.symInput, this.nameEl, this.periodSel, this.indBtn, this.fitBtn, this.rangeTag, this.priceBox);
+    const head = h('div', { class: 'ws-head' }, this.symInput, this.nameEl, this.periodTag, this.periodSel, this.indBtn, this.fitBtn, this.rangeTag, this.priceBox);
     this.chartEl = h('div', { class: 'ws-chart' });
     this.overlay = h('div', { class: 'ws-overlay', hidden: true });
     this.readout = h('div', { class: 'ws-readout' });
@@ -155,7 +156,14 @@ class Panel {
     this.symInput.value = this.state.code;
     this.nameEl.textContent = this.state.name || this.state.code || '—';
     this.periodSel.value = this.state.period;
+    this._updatePeriodTag();
     this._updateIndBtn();
+  }
+
+  _updatePeriodTag() {
+    if (!this.periodTag) return;
+    const labels = { '5m': '5m', '1d': '1D', '1w': '1W', '1mo': '1Mo', '15m': '15m', '30m': '30m' };
+    this.periodTag.textContent = labels[this.state.period] || this.state.period;
   }
 
   _updateIndBtn() {
@@ -222,14 +230,14 @@ class Panel {
     this.setStatus('loading', '行情加载中…');
     this.readout.textContent = '';
     try {
-      const isDaily = this.state.period === '1d';
-      // 选股页：1D 显示全部日线；只有 5m 等盘中周期使用 T-3~T+1 区间
-      const useRange = (this.view.rangeStart || this.view.rangeEnd) && !isDaily;
+      const isDailyLike = ['1d', '1w', '1mo'].includes(this.state.period);
+      // 选股页：5m 使用 T-3~T+1 区间；1D/1W/1Mo 显示全部历史（训练页再按 cutoff 截断）
+      const useRange = (this.view.rangeStart || this.view.rangeEnd) && !isDailyLike;
       const rangeEnd = useRange ? this.view.rangeEnd : null;
       const endDate = rangeEnd || this.view.endDate || null;
       const count = useRange
         ? 600
-        : (isDaily ? (COUNT_BY_PERIOD['1d'] || 320)
+        : (isDailyLike ? (COUNT_BY_PERIOD[this.state.period] || 320)
           : (endDate ? 480 : (COUNT_BY_PERIOD[this.state.period] || 600)));
       const res = await API.kline(this.state.code, this.state.period, count, endDate);
       if (token !== this.loadToken) return;
@@ -306,6 +314,12 @@ class Panel {
   }
 
   _updateSentimentForRange() {
+    if (this.view.showSentiment === false) {
+      this.body.classList.remove('has-sent');
+      this.sentHost.hidden = true;
+      if (this.sentChart) { try { this.sentChart.remove(); } catch (e) { /* ignore */ } this.sentChart = null; }
+      return;
+    }
     const active = this.state.period === '5m' && this.view.rangeStart && this.view.rangeEnd;
     this.body.classList.toggle('has-sent', !!active);
     this.sentHost.hidden = !active;
@@ -520,7 +534,11 @@ class Panel {
     if (!this.rangeTag) return;
     const a = this.view.rangeStart, b = this.view.rangeEnd;
     if (!a && !b) { this.rangeTag.hidden = true; this.rangeTag.textContent = ''; return; }
-    if (this.state.period === '1d') { this.rangeTag.textContent = '全部日线'; this.rangeTag.hidden = false; return; }
+    if (['1d', '1w', '1mo'].includes(this.state.period)) {
+      this.rangeTag.textContent = { '1d': '全部日线', '1w': '全部周线', '1mo': '全部月线' }[this.state.period];
+      this.rangeTag.hidden = false;
+      return;
+    }
     const f = (y) => y && y.length === 8 ? `${y.slice(0, 4)}-${y.slice(4, 6)}-${y.slice(6, 8)}` : '—';
     this.rangeTag.textContent = `${f(a)} ~ ${f(b)}`;
     this.rangeTag.hidden = false;
@@ -667,6 +685,10 @@ export class WorkspaceView {
     this.rangeEnd = null;
     this.t0Date = null;
     this.pageKey = 'workspace';
+    this.forceFour = false;
+    this.forceSingle = false;
+    this.showSentiment = true;
+    this.fixedPeriods = null;
   }
 
   mount() {
@@ -709,13 +731,18 @@ export class WorkspaceView {
   applyStore({ load = false } = {}) {
     const w = this.ctx.store.active();
     this.ws = w;
-    this.grid.className = 'ws-grid layout-' + w.layout;
-    const visible = panelCount(w.layout);
+    this.grid.className = 'ws-grid layout-' + (this.forceFour ? '4' : (this.forceSingle ? '1' : w.layout));
+    const visible = this.forceFour ? 4 : (this.forceSingle ? 1 : panelCount(w.layout));
     if (this.activeIndex >= visible) this.activeIndex = 0;
     this.panels.forEach((p, i) => {
       p.el.hidden = i >= visible;
       p.setState(w.panels[i]);
+      if (this.fixedPeriods && this.fixedPeriods[i]) p.setState({ ...p.state, period: this.fixedPeriods[i] });
     });
+    if (this.forceSingle && !this._singleInit) {
+      this.panels[0].setState({ ...this.panels[0].state, period: '5m' });
+      this._singleInit = true;
+    }
     this.markActive();
     if (load) this.loadVisible();
     // 同步顶栏联动开关（工作区切换时联动状态随工作区恢复）
@@ -745,7 +772,7 @@ export class WorkspaceView {
     const w = this.ctx.store.active();
     const targets = [];
     if (w.stockLink) {
-      const visible = panelCount(w.layout);
+      const visible = this.forceFour ? 4 : (this.forceSingle ? 1 : panelCount(w.layout));
       for (let i = 0; i < visible; i++) targets.push(i);
       if (!targets.includes(index)) targets.push(index);
     } else {
@@ -766,6 +793,7 @@ export class WorkspaceView {
     if (!p) return;
     if (!AVAILABLE_PERIODS.some((x) => x.id === period)) return;
     p.state.period = period;
+    p._updatePeriodTag();
     this.ctx.store.updatePanel(index, { period });
     p.load();
   }

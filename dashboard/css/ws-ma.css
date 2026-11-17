@@ -42,3 +42,7 @@
 .ws-sent-tip .t { color: #dbe7f5; margin-bottom: 2px; }
 .ws-sent-tip .r { display: flex; gap: 8px; justify-content: space-between; color: var(--muted); }
 @media (max-width: 1200px) { .ws-sent-chart, .ws-body.has-sent .ws-chart { display: none !important; } }
+
+.ws-period-tag { flex: 0 0 auto; font-size: 9.5px; font-weight: 700; color: #93c5fd; background: rgba(59,130,246,.14); border: 1px solid rgba(59,130,246,.35); border-radius: 4px; padding: 1px 4px; }
+.ws-grid.layout-4 .ws-head { gap: 4px; }
+.ws-grid.layout-4 .ws-head .ws-period-tag { display: inline-block; }

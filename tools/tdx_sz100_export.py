@@ -43,6 +43,8 @@ CDP_URL = "http://127.0.0.1:9333"
 CDP_WAIT = 25
 
 DEST_DEFAULT = os.path.join(ROOT, "AIData", "INFO", "SZ100.xlsx")
+# 未登录时等待用户手动登录的秒数（单独计时，不计入导出动作的 10s）
+LOGIN_WAIT_DEFAULT = int(os.environ.get("EXPORT_LOGIN_WAIT", "300"))
 SZ100_MSG = "流通市值大于1亿，主板非ST，显示所属概念，显示流通股本"
 URL_TMPL = "https://wenda.tdx.com.cn/site/wenda/stock_index.html?message={msg}"
 
@@ -89,6 +91,13 @@ def ensure_browser() -> tuple[bool, str]:
         return True, "调试端口已在线"
     if not os.path.exists(EDGE):
         return False, f"找不到 Edge：{EDGE}"
+    download_args = []
+    try:
+        import export_common
+        export_common.prepare_edge_profile_prefs()
+        download_args = export_common.EDGE_DOWNLOAD_FEATURE_ARGS
+    except Exception:
+        pass
     subprocess_run = __import__("subprocess").Popen
     subprocess_run([
         EDGE,
@@ -97,6 +106,7 @@ def ensure_browser() -> tuple[bool, str]:
         f"--user-data-dir={EDGE_PROFILE}",
         "--no-first-run",
         "--no-default-browser-check",
+        *download_args,
         query_url(),
     ])
     deadline = time.time() + CDP_WAIT
@@ -125,25 +135,12 @@ def close_browser() -> str:
 
 
 # ---------------------------------------------------------------- 导出
-def _find_downloaded(out_dir: str, since: float) -> str | None:
-    """在 out_dir / 用户 Downloads 中找最近生成的 xlsx（save_as 失败时的兜底）。"""
-    TE = _export_tool()
-    path = TE._newest_xlsx(out_dir, since)
-    if path:
-        return path
-    for extra in (os.path.expanduser("~/Downloads"),):
-        if os.path.isdir(extra):
-            path = TE._newest_xlsx(extra, since)
-            if path:
-                return path
-    return None
+def export_xlsx(out_dir: str, login_wait: int | None = None, timeout: int = 25,
+                download_timeout: int = 10) -> str:
+    """打开查询页 → 登录检测/等待 → 等表 → 点导出 → 等下载 → 返回原始 xlsx 路径。
 
-
-def export_xlsx(out_dir: str, login_wait: int = 300, timeout: int = 90) -> str:
-    """打开查询页 → 等待数据表 → 点导出 → 等待下载 → 返回原始 xlsx 路径。
-
-    浏览器生命周期：connect_over_cdp 只操作自己新开的标签页，结束时在 finally 里
-    page.close()（不影响用户其它 Edge 窗口）；专用 Edge 进程由 run_export 负责关闭。
+    登录等待单独计时（默认 LOGIN_WAIT_DEFAULT=300s 或 EXPORT_LOGIN_WAIT），
+    导出动作（点击→下载）限制在 10s 内。失败一律抛异常，由外层超时重试包装器处理。
     """
     TE = _export_tool()
     TE._ensure_playwright()
@@ -151,79 +148,87 @@ def export_xlsx(out_dir: str, login_wait: int = 300, timeout: int = 90) -> str:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise RuntimeError(f"未找到 playwright：{exc}") from exc
+    import export_common
 
+    wait_login = max(0, int(LOGIN_WAIT_DEFAULT if login_wait is None else login_wait))
     os.makedirs(out_dir, exist_ok=True)
     downloads: list = []
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(CDP_URL)
         ctx = browser.contexts[0]
-        page = ctx.new_page()  # 自己开新标签页，避免动用户已有标签
+        page = ctx.new_page()
+        diag = export_common.install_diagnostics(page)
         try:
+            log(f"[下载] {export_common.set_download_behavior(browser, page, out_dir)}")
+            shim = export_common.inject_layer_shim(page)
+            if shim != "already":
+                log(f"[补丁] 页面缺少 layer.js（站点 404），已注入最小 shim：{shim}")
+
             def on_download(d) -> None:
                 downloads.append(d)
                 log(f"[下载] 浏览器触发下载：{d.suggested_filename}")
 
             page.on("download", on_download)
             ctx.on("page", lambda pg: pg.on("download", on_download))
-            try:
-                page.evaluate("() => { try { localStorage.removeItem('currentMode'); } catch (e) {} }")
-            except Exception:
-                pass
 
             url = query_url()
-            deadline = time.time() + max(login_wait, timeout)
-            table_ok = False
-            while time.time() < deadline:
-                log(f"[打开] {url}")
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                except Exception as exc:
-                    log(f"[提示] 打开页面失败：{type(exc).__name__}: {exc}")
-                    continue
-                if TE._page_has_table(page) or TE._wait_table(page, 10):
-                    table_ok = True
-                    break
-                log("[等待] 数据表未出现：若窗口显示未登录，请登录；脚本会自动重试直到出现数据")
-                time.sleep(4)
-            if not table_ok:
-                TE._dump_debug(page, "sz100-no-table")
-                raise RuntimeError("页面未出现数据表（可能未登录/查询串不正确）")
+            log(f"[打开] {url}")
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            except Exception as exc:
+                log(f"[提示] 打开页面失败：{type(exc).__name__}: {exc}")
+                export_common.capture_diagnostics(page, "sz100-goto-fail", out_dir, diag)
+                raise RuntimeError("打开查询页失败")
+
+            # ---- 登录检测/等待（单独计时，不计入导出 10s）----
+            logged, _login_info = export_common.login_state(page)
+            if not logged:
+                log(f"[登录] 未登录：已打开导出 Edge 窗口，请在窗口内点「登录/注册」登录"
+                    f"（最长等待 {wait_login}s，登录后自动继续导出）")
+                deadline = time.time() + wait_login
+                while time.time() < deadline:
+                    time.sleep(2)
+                    logged, _login_info = export_common.login_state(page)
+                    if logged:
+                        break
+                if not logged:
+                    log(f"[错误] 登录等待超时（{wait_login}s），本次导出失败")
+                    export_common.capture_diagnostics(page, "sz100-login-timeout", out_dir, diag)
+                    raise RuntimeError("登录等待超时")
+                log("[登录] 登录成功，继续导出")
+
+            # ---- 等数据表（登录后页面可能刷新）----
+            if not (TE._page_has_table(page) or TE._wait_table(page, 15)):
+                log("[错误] 页面未出现数据表（可能查询串不正确/网络异常）")
+                for err in (diag or {}).get("pageerrors", [])[-3:]:
+                    log(f"[页面错误] {err}")
+                export_common.capture_diagnostics(page, "sz100-no-table", out_dir, diag)
+                raise RuntimeError("页面未出现数据表")
 
             log("[数据] 数据表已加载")
             started = time.time()
             if not TE._click_export(page):
-                TE._dump_debug(page, "sz100-no-export-button")
+                log("[错误] 未找到「导出数据」按钮（.tdx-btn-exportdata 可能已变化）")
+                export_common.capture_diagnostics(page, "sz100-no-button", out_dir, diag)
                 raise RuntimeError("未找到“导出数据”按钮")
             TE._handle_export_popover(page)
 
-            # 等待下载并落盘：save_as 失败时重试，仍失败则扫描下载目录兜底
-            path: str | None = None
-            wait_deadline = time.time() + 150
-            while time.time() < wait_deadline:
-                if downloads:
-                    d = downloads[-1]
-                    target = os.path.join(out_dir, d.suggested_filename)
-                    for _attempt in range(10):
-                        try:
-                            d.save_as(target)
-                            if os.path.exists(target) and os.path.getsize(target) > 0:
-                                path = target
-                                break
-                        except Exception as exc:
-                            log(f"[下载] 保存失败，重试：{type(exc).__name__}: {exc}")
-                        time.sleep(1)
-                    if path:
-                        break
-                time.sleep(1)
-            if path is None:
-                path = _find_downloaded(out_dir, started)
-            if not path or not os.path.exists(path):
-                TE._dump_debug(page, "sz100-no-download")
-                raise RuntimeError("导出后没有找到下载的 xlsx 文件")
-            log(f"[下载] 文件：{path}  ({os.path.getsize(path)} 字节)")
+            # ---- 导出动作：点击后 10s 内必须产生下载 ----
+            path = export_common.wait_for_download(downloads, out_dir, started,
+                                                   timeout_s=download_timeout)
+            action_elapsed = round(time.time() - started, 1)
+            if not path:
+                log(f"[错误] 导出动作超时（{action_elapsed}s 内没有触发下载，≤10s 上限）：可能页面 JS 报错"
+                    f"（layer.js 404）或被站点限制")
+                for err in (diag or {}).get("pageerrors", [])[-3:]:
+                    log(f"[页面错误] {err}")
+                for bad in (diag or {}).get("badResponses", [])[-3:]:
+                    log(f"[资源错误] {bad.get('status')} {bad.get('url')}")
+                export_common.capture_diagnostics(page, "sz100-no-download", out_dir, diag)
+                raise RuntimeError("导出动作 10s 内没有产生下载文件")
+            log(f"[下载] 文件：{path}  ({os.path.getsize(path)} 字节，导出动作 {action_elapsed}s)")
             return path
         finally:
-            # attach 模式只关自己开的标签页，不关用户其它 Edge 窗口
             try:
                 if not page.is_closed():
                     page.close()

@@ -51,6 +51,7 @@ const enc = encodeURIComponent;
 export const API = {
   meta: () => getJSON('/api/meta?ts=' + Date.now(), 8000),
   strategies: () => getJSON('/api/strategies'),
+  jgd: (refresh = false) => getJSON('/api/jgd' + (refresh ? '?refresh=1' : ''), 60000),
   dashboard: (strategy, pickMode = 'first', sellMode = '5m') =>
     getJSON(`/api/dashboard?strategy=${enc(strategy)}&pick_mode=${enc(pickMode)}&sell_mode=${enc(sellMode)}`, 30000),
   picks: (strategy, refresh = false) =>

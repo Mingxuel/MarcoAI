@@ -3,7 +3,7 @@
  * 事件：onSelect(row) 点击行；onAdd(row) 点击 +；onCollapse() 收起右栏。
  * v1.2：TPO T/T-1 不再用独立卡片，而是与日期分组同构渲染（同一套列/表头/行高/颜色/排序）。
  */
-import { h, clear, fmt, pct, n, fmtDate, fmtYm, isLimitUp, toast } from '../util.js?v=20261106ah';
+import { h, clear, fmt, pct, n, fmtDate, fmtYm, isLimitUp, toast } from '../util.js?v=20261106bd';
 
 const TPO_KEY = 'marco.picks.tpoOpenV2';
 const SORTABLE = (col) => !!col.sortable;
@@ -29,7 +29,8 @@ export class PickList {
     this.onAdd = opts.onAdd || (() => {});
     this.onCollapse = opts.onCollapse || null;
 
-    this.strategy = (this.adapter.listSources()[0] || {}).id || 'TPO_M5';
+    const srcs = this.adapter.listSources();
+    this.strategy = srcs.some((x) => x.id === 'TPO_M5_PLUS') ? 'TPO_M5_PLUS' : ((srcs[0] || {}).id || 'TPO_M5');
     this.data = null;
     this.month = null;
     this.sortKey = null;
@@ -255,11 +256,11 @@ export class PickList {
       }
       const label = g.cand
         ? `候选 · 未回测 ${fmtDate(g.date)}（${g.rows.length} 只）`
-        : `${fmtDate(g.date)}（${g.rows.length} 只）`;
+        : `${fmtDate(g.date)}${g.filtered ? '（过滤/空仓）' : ''}（${g.rows.length} 只）`;
       tbody.appendChild(h('tr', { class: 'group-row' + (g.cand ? ' cand' : '') },
         h('td', { colspan: columns.length }, label)));
       if (!g.rows.length) {
-        tbody.appendChild(emptyRow(g.cand ? '该日暂无候选（未回测）' : '该日无股票'));
+        tbody.appendChild(emptyRow(g.emptyText || (g.cand ? '该日暂无候选（未回测）' : '该日无股票')));
         return;
       }
       g.rows.forEach(appendDataRow);
@@ -272,7 +273,7 @@ export class PickList {
       const emptyDates = [];
       for (const g of groups) {
         if (g.tpo) { addGroup(g); continue; }
-        if (!g.cand && !g.rows.length) { emptyDates.push(g.date); continue; } // 右栏窄，空日期汇总到底部一行
+        if (!g.cand && !g.rows.length && !g.filtered) { emptyDates.push(g.date); continue; } // 右栏窄，空日期汇总到底部一行（过滤日保留单列）
         addGroup(g);
       }
       if (emptyDates.length && emptyDates.length <= 2) {

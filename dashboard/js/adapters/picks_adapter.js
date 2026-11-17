@@ -13,7 +13,7 @@ export const PICK_COLUMNS = [
   { key: 'code', label: '代码', short: '代码', sortable: true, type: 'str', align: 'left', width: '15%' },
   { key: 'name', label: '名称', short: '名称', sortable: false, type: 'str', align: 'left', width: '15%' },
   { key: 'chg', label: '涨跌幅%', short: '涨跌%', sortable: true, type: 'num', align: 'num', width: '11%' },
-  { key: 'sell', label: '实际卖出涨幅%(5m,扣费)', short: '卖出(5m)', sortable: true, type: 'num', align: 'num', width: '19%' },
+  { key: 'sell', label: '卖出（S6 实算）', short: '卖出(S6实算)', sortable: true, type: 'num', align: 'num', width: '19%' },
   { key: 'highPct', label: '最高涨幅%', short: '最高%', sortable: true, type: 'num', align: 'num', width: '11%' },
   { key: 'lowPct', label: '最低涨幅%', short: '最低%', sortable: true, type: 'num', align: 'num', width: '11%' },
   { key: 'mcap', label: '市值(亿)', short: '市值', sortable: true, type: 'num', align: 'num', width: '11%' },
@@ -34,7 +34,7 @@ export class PicksAdapter {
   /** 可用列表来源（未来可返回多套选股策略/条件） */
   listSources() {
     const list = (this.meta.strategies && this.meta.strategies.length) ? this.meta.strategies : ['TPO_M5'];
-    return list.map((s) => ({ id: s, label: s }));
+    return list.map((s) => ({ id: s, label: s === 'TPO_M5_PLUS' ? 'TPO_M5+' : s }));
   }
 
   columns() { return PICK_COLUMNS; }
@@ -50,6 +50,7 @@ export class PicksAdapter {
     const months = Array.isArray(raw.months) ? raw.months : [];
     const dates = Array.isArray(raw.dates) ? raw.dates : [];
     const picks = raw.picks || {};
+    const filteredDates = Array.isArray(raw.filteredDates) ? raw.filteredDates : [];
     const candidateDates = Array.isArray(raw.candidate_dates)
       ? raw.candidate_dates
       : (Array.isArray(raw.cand_group_dates) ? raw.cand_group_dates : []);
@@ -63,6 +64,7 @@ export class PicksAdapter {
       dates,
       picks,
       candidateDates,
+      filteredDates,
       latestCandidateDate: latestCand,
       tpoWindow: raw.tpoWindow || {},
       dateMeta: raw.dateMeta || {},
@@ -155,7 +157,8 @@ export class PicksAdapter {
       code: stock.code || '',
       name: stock.name || '',
       chg: stock.chg == null ? null : Number(stock.chg),
-      sell: stock.sell_chg_5m == null ? null : Number(stock.sell_chg_5m),
+      sell: stock.pnlS6 == null ? (stock.sell_chg_5m == null ? null : Number(stock.sell_chg_5m)) : Number(stock.pnlS6),
+      sellS6: stock.sellS6, pnlS6: stock.pnlS6, branchS6: stock.branchS6,
       highPct: pre && high != null && !Number.isNaN(high) ? ((high - pre) / pre) * 100 : null,
       lowPct: pre && low != null && !Number.isNaN(low) ? ((low - pre) / pre) * 100 : null,
       mcap: stock.mcap == null ? null : Number(stock.mcap),
@@ -177,7 +180,9 @@ export class PicksAdapter {
     for (const date of this.monthDates(data, month)) {
       const cand = this.isCandDate(data, date);
       const list = (picks[date] || []).map((s) => this._row(s, date, cand));
-      groups.push({ date, cand, rows: list });
+      const filtered = (data && data.filteredDates || []).includes(date);
+      groups.push({ date, cand, rows: list, filtered,
+        emptyText: filtered ? '过滤/空仓（T-1反抽≥3%）' : null });
       rows.push(...list);
     }
     return { groups, rows, tpoGroups };

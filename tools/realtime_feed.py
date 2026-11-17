@@ -474,6 +474,7 @@ class RealtimeFeed:
         self._picks = None
         self.next_day_path = os.environ.get("NEXT_DAY_PATH") or os.path.join(data_dir, "NEXT_DAY", "strategy.json")
         self.preclose_path = os.environ.get("PRECLOSE_PATH") or os.path.join(data_dir, "NEXT_DAY", "preclose_strategy.json")
+        self.strategy_plus_path = os.environ.get("STRATEGY_PLUS_PATH") or os.path.join(data_dir, "NEXT_DAY", "strategy_plus.json")
         self._nextday_source = None
         self._nextday_cache = None
         self._nextday_mtime = -1.0
@@ -810,6 +811,27 @@ class RealtimeFeed:
 
 
     # ------------------------------------------------------------ NEXT_DAY artifact
+    def _load_next_day_plus(self):
+        """可选读取 AIData/NEXT_DAY/strategy_plus.json（缺失/损坏不报错）。"""
+        try:
+            if not os.path.isfile(self.strategy_plus_path):
+                return None
+            raw = json.loads(_read_text(self.strategy_plus_path))
+            if not isinstance(raw, dict):
+                return None
+            buy = raw.get("buyList") if isinstance(raw.get("buyList"), list) else []
+            return {
+                "available": True,
+                "buyDate": raw.get("buyDate"),
+                "forTradeDate": raw.get("forTradeDate"),
+                "firstPick": raw.get("firstPick"),
+                "buyList": buy,
+                "generatedAt": raw.get("generatedAt"),
+                "source": "strategy_plus",
+            }
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
     def _load_next_day(self):
         """读 AIData/NEXT_DAY/strategy.json（每日更新产出）；过期/缺失时返回 available=False。"""
         now = _dt.datetime.now()
@@ -961,6 +983,7 @@ class RealtimeFeed:
         self._refresh_candidates()
         holdings_in = list(self._read_holdings())
         next_day = self._load_next_day()
+        next_day_plus = self._load_next_day_plus()
         env = copy.deepcopy(self._env_cache) if self._env_cache else {}
 
         tq_ready = self._ensure_tq()
@@ -1309,6 +1332,7 @@ class RealtimeFeed:
             "holdings": holdings_out,
             "strategy": strategy,
             "nextDay": next_day,
+            "strategyPlus": next_day_plus,
             "topPicks": top_picks,
             "topPickNow": top_pick_now,
             "holdingsToday": holdings_today,

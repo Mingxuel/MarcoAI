@@ -31,8 +31,9 @@ VDIR = os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc")
 
 
 def _read_text(path):
+    """STRATEGY/1D 等混合编码文件统一解码：utf-8-sig → utf-8 → gbk → gb18030 → latin-1。"""
     raw = open(path, "rb").read()
-    for enc in ("utf-8", "gbk", "gb2312", "latin-1"):
+    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030", "gb2312", "latin-1"):
         try:
             return raw.decode(enc)
         except (UnicodeDecodeError, LookupError):
@@ -226,6 +227,9 @@ def _day_sell(buy, ohlc, code):
     return cl
 
 
+_INDEX_DATA_CACHE = {}
+
+
 def _load_index_data(root, env_mode="s6", width_mode="s6"):
     """环境评分/宽度（日线 MA60）。
 
@@ -233,6 +237,9 @@ def _load_index_data(root, env_mode="s6", width_mode="s6"):
     宽度 S6 只用沪深300+创业板指（10:00 价 > 前一日日线收盘，0~2）。
     保留 env_mode=three/legacy7、width_mode=three/legacy7 供旧口径对比。
     """
+    cache_key = (str(root), env_mode, width_mode)
+    if cache_key in _INDEX_DATA_CACHE:
+        return _INDEX_DATA_CACHE[cache_key]
     data_dir = os.path.join(root, "AIData", "INDEX_5M")
     three = [("000300.SH", "沪深300"), ("399006.SZ", "创业板指"), ("399986.SZ", "中证银行")]
     all_codes = list(dict.fromkeys([c for c, _n in three] + GROWTH_INDEXES))
@@ -338,9 +345,11 @@ def _load_index_data(root, env_mode="s6", width_mode="s6"):
             if len(vals) == len(codes):
                 w10 = sum(vals)
         width10[ds] = w10
-    return {"dates": dates, "env": env_above, "env_score": env_score, "env_good": env_good,
-            "env_details": env_details, "width10": width10,
-            "env_mode": env_mode, "width_mode": width_mode}
+    result = {"dates": dates, "env": env_above, "env_score": env_score, "env_good": env_good,
+              "env_details": env_details, "width10": width10,
+              "env_mode": env_mode, "width_mode": width_mode}
+    _INDEX_DATA_CACHE[cache_key] = result
+    return result
 
 
 def _bar_at(bars, hm):
@@ -390,6 +399,136 @@ def _bplus_sell(bars, buy, env_good, width10, code="", width_threshold=4, env_mo
                 b = next((x for x in bars if x[0] >= 10 * 60), bars[-1])
             sell, reason = b[4], "S6-10:00卖出" if env_mode == "s6" else "10:00卖出"
     return sell, reason
+
+
+def _bplus_half_sell(bars, buy, env_good, width10, code="", width_threshold=4, env_mode="s6", score=None):
+    """S6 弱势(score==0)半仓变体（其余分支与 S6 相同）。
+
+    - 涨停价优先 → -5% 止损（触发即全仓卖出）；
+    - score>=2：持到 14:55；
+    - score==1：宽度够(>=2) → 14:55，否则 10:00；
+    - score==0：9:30~10:00 每根 5m 收盘价相对买入价 >0% → 该根收盘卖半仓，
+      剩余半仓 10:00 卖出；若 9:30~10:00 均未 >0%，10:00 全仓卖出。
+    返回（混合卖出价, 说明）。
+    """
+    if not buy or buy <= 0 or not bars:
+        return None, "no-bars"
+    limit = _limit_price(buy, _limit_ratio(code))
+    stop_price = buy * 0.95
+    for minute, _o, hi, _lo, cl in bars:
+        if minute > 14 * 60 + 55:
+            break
+        if hi >= limit:
+            return limit, "涨停价卖"
+        if cl <= stop_price:
+            return cl, "止损卖"
+
+    def _bar14() -> dict | tuple:
+        b = _bar_at(bars, 14 * 60 + 55)
+        if b is None:
+            b = next((x for x in reversed(bars) if x[0] <= 14 * 60 + 55), bars[-1])
+        return b
+
+    def _bar10() -> dict | tuple:
+        b = _bar_at(bars, 10 * 60)
+        if b is None:
+            b = next((x for x in bars if x[0] >= 10 * 60), bars[-1])
+        return b
+
+    if env_mode == "s6":
+        if score is None or score >= 2:
+            return _bar14()[4], "S6持有到14:55"
+        if score == 1:
+            hold = (width10 is not None and width10 >= 2)
+            if hold:
+                return _bar14()[4], "S6持有到14:55"
+            return _bar10()[4], "S6-10:00卖出"
+        # score == 0：半仓变体
+        trigger = None
+        for minute, _o, _hi, _lo, cl in bars:
+            if minute < 9 * 60 + 30:
+                continue
+            if minute > 10 * 60:
+                break
+            if cl > buy:
+                trigger = (minute, cl)
+                break
+        b10 = _bar10()[4]
+        if trigger is None:
+            return b10, "S6-10:00卖出"
+        sp_half = 0.5 * trigger[1] + 0.5 * b10
+        hh, mm = divmod(trigger[0], 60)
+        return sp_half, f"S6半仓{hh:02d}:{mm:02d}卖半仓+10:00卖"
+
+    # 非 S6 环境：与 _bplus_sell 非 s6 分支一致
+    hold = bool(env_good) or (width10 is not None and width10 >= width_threshold)
+    return (_bar14() if hold else _bar10())[4], "持有到14:55" if hold else "10:00卖出"
+
+
+def _bplus_half2_sell(bars, buy, env_good, width10, code="", width_threshold=4, env_mode="s6", score=None):
+    """S6 弱势(score==0)「两次卖完」变体。
+
+    - 涨停价优先 → -5% 止损（触发即全仓卖）；
+    - score>=2：持到 14:55；score==1：宽度够 → 14:55，否则 10:00（与 S6 相同）；
+    - score==0：从 9:35 起每 5 分钟检查 5m 收盘价相对买入价：
+        * 第 1 次 >0% → 卖出 50%；
+        * 第 2 次 >0% → 剩余 50% 全部卖出（清仓）；
+        * 第 3 次起无仓可卖；
+        * 10:00 仍有剩余 → 全部卖出（0 次触发 → 10:00 全仓；1 次触发 → 10:00 卖剩余 50%）。
+    返回（加权平均卖出价, 说明）。
+    """
+    if not buy or buy <= 0 or not bars:
+        return None, "no-bars"
+    limit = _limit_price(buy, _limit_ratio(code))
+    stop_price = buy * 0.95
+    for minute, _o, hi, _lo, cl in bars:
+        if minute > 14 * 60 + 55:
+            break
+        if hi >= limit:
+            return limit, "涨停价卖"
+        if cl <= stop_price:
+            return cl, "止损卖"
+
+    def _bar14():
+        b = _bar_at(bars, 14 * 60 + 55)
+        if b is None:
+            b = next((x for x in reversed(bars) if x[0] <= 14 * 60 + 55), bars[-1])
+        return b
+
+    def _bar10():
+        b = _bar_at(bars, 10 * 60)
+        if b is None:
+            b = next((x for x in bars if x[0] >= 10 * 60), bars[-1])
+        return b
+
+    if env_mode == "s6":
+        if score is None or score >= 2:
+            return _bar14()[4], "S6持有到14:55"
+        if score == 1:
+            hold = (width10 is not None and width10 >= 2)
+            if hold:
+                return _bar14()[4], "S6持有到14:55"
+            return _bar10()[4], "S6-10:00卖出"
+        # score == 0：两次卖完
+        triggers = []
+        for minute, _o, _hi, _lo, cl in bars:
+            if minute < 9 * 60 + 35:
+                continue
+            if minute > 10 * 60:
+                break
+            if cl > buy:
+                triggers.append((minute, cl))
+                if len(triggers) >= 2:
+                    break
+        p10 = _bar10()[4]
+        if not triggers:
+            return p10, "S6两次卖(触发0次)"
+        if len(triggers) == 1:
+            return 0.5 * triggers[0][1] + 0.5 * p10, "S6两次卖(触发1次)"
+        return 0.5 * triggers[0][1] + 0.5 * triggers[1][1], "S6两次卖(触发2次)"
+
+    hold = bool(env_good) or (width10 is not None and width10 >= width_threshold)
+    return (_bar14() if hold else _bar10())[4], "持有到14:55" if hold else "10:00卖出"
 
 
 def _fallback_sell(buy, bars):
@@ -623,7 +762,7 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         months = 12
     if pick_mode not in ("first", "avg", "last"):
         pick_mode = "first"
-    if sell_mode not in ("bplus", "legacy5m", "day"):
+    if sell_mode not in ("bplus", "legacy5m", "day", "s6_half", "s6_half2"):
         sell_mode = "bplus"
     if env_mode not in ("s6", "three", "legacy7"):
         env_mode = "s6"
@@ -719,7 +858,7 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         env_good = idx["env_good"].get(date)
         width10 = idx["width10"].get(date)
         width_threshold = 4 if width_mode == "legacy7" else 2
-        bplus_ok = sell_mode == "bplus" and (env_score is not None if env_mode == "s6" else (env_good is not None and width10 is not None))
+        bplus_ok = sell_mode in ("bplus", "s6_half", "s6_half2") and (env_score is not None if env_mode == "s6" else (env_good is not None and width10 is not None))
         if sell_mode == "bplus":
             if bplus_ok:
                 bplus_days += 1
@@ -747,7 +886,15 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
             elif sell_mode == "day":
                 sp, reason = _day_sell(buy, date_raw, code), "day"
             elif bplus_ok and bars:
-                sp, reason = _bplus_sell(bars, buy, bool(env_good), width10, code, width_threshold, env_mode, env_score)
+                if sell_mode == "s6_half":
+                    sp, reason = _bplus_half_sell(bars, buy, bool(env_good), width10, code,
+                                                  width_threshold, env_mode, env_score)
+                elif sell_mode == "s6_half2":
+                    sp, reason = _bplus_half2_sell(bars, buy, bool(env_good), width10, code,
+                                                   width_threshold, env_mode, env_score)
+                else:
+                    sp, reason = _bplus_sell(bars, buy, bool(env_good), width10, code,
+                                             width_threshold, env_mode, env_score)
             else:
                 sp, reason = _fallback_sell(buy, bars), "fallback"
                 fallback_used = True
@@ -857,7 +1004,7 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         "badge": {"bplus": "B+ 卖法 · 2026 年起生效（此前回退现状）",
                   "legacy5m": "原始价 5m 卖法（毛收益）",
                   "day": "原始价日线卖法（毛收益）"}.get(sell_mode, "原始价回测"),
-        "fallbackDays": fallback_days if sell_mode == "bplus" else 0,
+        "fallbackDays": fallback_days if sell_mode in ("bplus", "s6_half", "s6_half2") else 0,
         "fallbackNote": "INDEX_5M/MA60 不足的日期回退现状 5m 卖法",
         "inputSig": sig,
         "engineVersion": ENGINE_VERSION,

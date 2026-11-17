@@ -13,9 +13,11 @@ Run.py —— 主交互菜单
     6. 上传 Gitee  —— 提交改动并推送到 Gitee 仓库（remote: origin）
     7. 上传 GitHub —— 提交改动并推送到 GitHub 仓库（remote: github）
     9. 重启服务器 —— 重启新 UI 服务（dashboard_server，端口 8765）并等待就绪
-    88. 一条龙更新 —— 进入后 5 秒倒计时（默认策略 TPO_M5 + 周期 12 个月，倒计时内按键转人工选择），
-                      再依次：网页导出（涨停表→TOP_ORIGIN；SZ100→INFO）→ 更新数据(含5M) → 指数5m全量
-                      → 更新同花顺 → 生成下一交易日名单 → 重启新 UI 服务（Gitee 默认关闭）
+    88. 一条龙更新 —— 进入后 5 秒倒计时（默认策略 TPO_M5+ + 周期 12 个月，倒计时内按键转人工选择），
+                      再依次：网页导出（涨停表→TOP_ORIGIN；SZ100→INFO）→ 更新数据(含5M)
+                      → 生成周线/月线（日线聚合）→ 生成 TPO_M5+（T-1 反抽过滤）→ 指数5m全量 → 更新同花顺
+                      → 生成下一交易日名单（默认 TPO_M5+ → strategy.json；TPO_M5 对照 → strategy_tpom5.json）
+                      → 重启新 UI 服务（Gitee 默认关闭）
     0. 退出
 执行完任一项后自动回到主菜单。
 
@@ -23,6 +25,7 @@ Run.py —— 主交互菜单
 """
 
 import datetime
+import functools
 import json
 import os
 import subprocess
@@ -99,24 +102,52 @@ def _do_restart_ui() -> dict:
     return result
 
 
+def _load_regular_tool(name: str):
+    """以标准模块名导入 tools/<name>.py（供 multiprocessing spawn 反序列化导出函数）。"""
+    import importlib
+    tools_dir = os.path.join(_ROOT, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    return importlib.import_module(name)
+
+
+def _run_export_with_retry(label: str, job, kind: str, date_str: str | None = None) -> dict:
+    """网页导出：登录等待单独计时（≤login_wait），导出动作 10s 超时；失败重试 1 次、两次失败跳过。"""
+    retry = _load_tool("export_retry")
+    login_wait = int(os.environ.get("EXPORT_LOGIN_WAIT", "300"))
+    func = functools.partial(job.run_job, kind, date_str)
+    # 超时口径：登录等待单独计时（未登录时打开窗口等人登录 ≤login_wait），导出动作 10s + 余量
+    wrapped = retry.run_with_timeout_retry(func, timeout=login_wait + 45, retries=2, label=label)
+    for a in wrapped.get("attempts") or []:
+        color = G if a.get("ok") else Y
+        extra = "" if a.get("ok") else f"：{a.get('error')}"
+        state = "成功" if a.get("ok") else "失败"
+        print(f"  {color}{label} 第{a.get('n')}次{state}（{a.get('elapsed')}s）{extra}{R}")
+    return wrapped
+
+
 def _pipeline_export_web(day: datetime.date) -> tuple[dict, dict]:
-    """一条龙②：网页导出 涨停表→AIData/TOP_ORIGIN，SZ100→AIData/INFO/SZ100.xlsx（失败不阻断）。"""
-    top: dict = {"ok": False}
-    sz100: dict = {"ok": False}
-    try:
-        top = _load_tool("daily_update").step_export(day, dry_run=False)
-        if top.get("ok"):
-            print(f"  {G}涨停表：{top.get('note') or top.get('path')}{R}")
-        else:
-            print(f"  {Y}!!!!! 涨停表导出失败：{top.get('error')}{R}")
-    except BaseException as exc:  # noqa: BLE001
-        print(f"  {Y}!!!!! 涨停表导出异常：{type(exc).__name__}: {exc}{R}")
-    try:
-        sz100 = _load_tool("tdx_sz100_export").run_export()
+    """一条龙②：网页导出 涨停表→AIData/TOP_ORIGIN，SZ100→AIData/INFO/SZ100.xlsx。
+
+    两处导出各自：登录等待单独计时；导出动作 10 秒超时；失败重试 1 次；两次失败打印警告并跳过（不中断一条龙）。
+    """
+    job = _load_regular_tool("export_job")
+    top: dict = {"ok": False, "skipped": True}
+    sz100: dict = {"ok": False, "skipped": True}
+
+    wrapped = _run_export_with_retry("涨停表导出", job, "top", day.isoformat())
+    if wrapped.get("ok"):
+        top = dict(wrapped.get("result") or {})
+        print(f"  {G}涨停表：{top.get('note') or top.get('path')}{R}")
+    else:
+        print(f"  {Y}⚠ 涨停表网页导出失败，已跳过（其他步骤继续）{R}")
+
+    wrapped = _run_export_with_retry("SZ100导出", job, "sz100")
+    if wrapped.get("ok"):
+        sz100 = dict(wrapped.get("result") or {})
         print(f"  {G}SZ100：{sz100.get('total')} 行数据（按股票代码升序，前两行标题保留）{R}")
-    except BaseException as exc:  # noqa: BLE001
-        print(f"  {Y}!!!!! SZ100 导出/后处理失败：{type(exc).__name__}: {exc}{R}")
-        print(f"  {Y}（旧 SZ100.xlsx 未改动，继续沿用现有股票池）{R}")
+    else:
+        print(f"  {Y}⚠ SZ100 网页导出失败，已跳过（其他步骤继续；旧 SZ100.xlsx 未改动）{R}")
     return top, sz100
 
 
@@ -131,24 +162,76 @@ def _pipeline_export_index_5m() -> dict:
     return {"ok": False, "detail": tail}
 
 
-def _pipeline_next_day(day: datetime.date) -> dict:
-    """一条龙⑥：生成下一交易日 TPO_M5 名单 → AIData/NEXT_DAY/strategy.json（失败不阻断）。"""
-    code, out = _run_tool_script("next_day_strategy", ["--buy-date", day.strftime("%Y%m%d")], timeout=900)
-    payload: dict | None = None
+def _pipeline_strategy_plus() -> dict:
+    """一条龙④：生成 TPO_M5+ 策略数据（TPO_M5 + T-1 反抽过滤）→ AIData/STRATEGY/TPO_M5_PLUS（失败不阻断）。
+
+    须在 UPDATE_ALL（其中 UPDATE_STRATEGY_TPO_M5 生成 TPO_M5）之后执行。
+    """
+    code, out = _run_tool_script("tpo_m5_plus", [], timeout=900)
+    result: dict | None = None
     for line in reversed(out.splitlines()):
-        if line.startswith("NEXT_DAY_JSON "):
+        if line.startswith("TPO_M5_PLUS_JSON "):
             try:
-                payload = json.loads(line[len("NEXT_DAY_JSON "):])
+                result = json.loads(line[len("TPO_M5_PLUS_JSON "):])
             except json.JSONDecodeError:
-                payload = None
+                result = None
             break
-    if code == 0 and payload and payload.get("ok"):
-        pick = payload.get("firstPick") or {}
-        print(f"  {G}forTradeDate={payload.get('forTradeDate')}，首选={pick.get('code', '空仓')} "
-              f"{pick.get('name', '')}，buyList={payload.get('buyListCount')} 只{R}")
-        return payload
-    print(f"  {Y}!!!!! 生成下一交易日名单失败（不阻断）：{out[-300:]}{R}")
+    if code == 0 and result and result.get("ok"):
+        print(f"  {G}TPO_M5+：{result.get('total')} 个交易日（过滤空仓 {result.get('skipCount')} 天，"
+              f"保留 {result.get('keepCount')} 天）{R}")
+        return result
+    print(f"  {Y}!!!!! 生成 TPO_M5+ 失败（不阻断）：{out[-300:]}{R}")
     return {"ok": False}
+
+
+def _pipeline_build_periods() -> dict:
+    """一条龙④：由日线聚合生成周线/月线（AIData/1W、1MONTH；指数 → INDEX_1W、INDEX_1MONTH）。"""
+    code, out = _run_tool_script("build_periods", [], timeout=900)
+    result: dict | None = None
+    for line in reversed(out.splitlines()):
+        if line.startswith("PERIODS_JSON "):
+            try:
+                result = json.loads(line[len("PERIODS_JSON "):])
+            except json.JSONDecodeError:
+                result = None
+            break
+    if code == 0 and result:
+        print(f"  {G}周线/月线：写文件 {result.get('files')} 个，行数 {result.get('rows')}，"
+              f"耗时 {result.get('elapsed')}s{R}")
+        return result
+    print(f"  {Y}!!!!! 生成周线/月线失败（不阻断）：{out[-300:]}{R}")
+    return {"ok": False}
+
+
+def _pipeline_next_day(day: datetime.date) -> dict:
+    """一条龙⑦：生成下一交易日名单（默认策略 TPO_M5+ → strategy.json；TPO_M5 对照 → strategy_tpom5.json）。"""
+    buy = day.strftime("%Y%m%d")
+    next_dir = os.path.join(_ROOT, "AIData", "NEXT_DAY")
+    jobs = (
+        ("TPO_M5+", ["--strategy", "TPO_M5_PLUS", "--out", os.path.join(next_dir, "strategy.json")]),
+        ("TPO_M5", ["--strategy", "TPO_M5", "--out", os.path.join(next_dir, "strategy_tpom5.json")]),
+    )
+    results: dict = {}
+    for label, extra in jobs:
+        code, out = _run_tool_script("next_day_strategy", ["--buy-date", buy] + extra, timeout=900)
+        payload: dict | None = None
+        for line in reversed(out.splitlines()):
+            if line.startswith("NEXT_DAY_JSON "):
+                try:
+                    payload = json.loads(line[len("NEXT_DAY_JSON "):])
+                except json.JSONDecodeError:
+                    payload = None
+                break
+        if code == 0 and payload and payload.get("ok"):
+            pick = payload.get("firstPick") or {}
+            print(f"  {G}{label}：forTradeDate={payload.get('forTradeDate')}，"
+                  f"首选={pick.get('code', '空仓')} {pick.get('name', '')}，"
+                  f"buyList={payload.get('buyListCount')} 只{R}")
+            results[label] = payload
+        else:
+            print(f"  {Y}!!!!! 生成下一交易日名单（{label}）失败（不阻断）：{out[-200:]}{R}")
+            results[label] = {"ok": False}
+    return results
 
 
 def _safe_rmtree(path: str):
@@ -416,11 +499,11 @@ def _do_ths():
 
 def _pipeline_choose(seconds: int = 5):
     """一条龙进入时提供 5 秒倒计时：倒计时内按任意键 → 转人工选择策略/周期；
-    倒计时结束未按键 → 直接采用默认（策略=TPO_M5，周期=最近12个月）。
+    倒计时结束未按键 → 直接采用默认（策略=TPO_M5+，周期=最近12个月）。
 
     返回 (strategy, scope_codes, recent_days_5m)；用户中途取消（人工选择时选 0）返回 None。
     """
-    default_strategy = "TPO_M5"
+    default_strategy = "TPO_M5_PLUS"   # 默认策略 = TPO_M5+（反抽过滤）
     default_months = 12  # 对应 _PERIOD_OPTIONS 中「最近 12 个月」
 
     # Windows 用 msvcrt 做非阻塞按键检测；其它平台降级为「仅默认、不可中断」
@@ -444,7 +527,7 @@ def _pipeline_choose(seconds: int = 5):
         return strategy, scope_codes, recent_days_5m
 
     print(f"\n  {C}{B}═══ 一条龙更新（{seconds} 秒后自动以默认执行）═══{R}")
-    print(f"  {Y}默认：策略 = {default_strategy}，周期 = 最近 12 个月（按时间窗圈定 5M 下载范围）{R}")
+    print(f"  {Y}默认：策略 = {default_strategy}（TPO_M5+），周期 = 最近 12 个月（按时间窗圈定 5M 下载范围）{R}")
     print(f"  {G}倒计时内按任意键 → 进入人工选择（策略 / 周期）；什么也不按 → {seconds} 秒后自动开始{R}")
     deadline = time.time() + seconds
     while True:
@@ -465,7 +548,7 @@ def _pipeline_choose(seconds: int = 5):
 
 
 def _do_pipeline():
-    """菜单 88：一条龙数据更新 —— 倒计时默认（TPO_M5 + 12 个月）或人工选择策略/周期，然后依次：
+    """菜单 88：一条龙数据更新 —— 倒计时默认（TPO_M5+ + 12 个月）或人工选择策略/周期，然后依次：
     ② 网页导出（涨停表→TOP_ORIGIN；SZ100→INFO）
     ③ 更新数据（UPDATE_ALL，含 5M；UPDATE_STOCK_CODES 会用刚导出的 SZ100）
     ④ 指数/宽基 5m 全量
@@ -475,7 +558,8 @@ def _do_pipeline():
     Gitee 默认关闭（需要时用菜单 6）；各步骤错误互不影响，最终汇总。
     """
     print(f"\n  {C}{B}═══ 一条龙更新：① 选策略 → ② 网页导出(涨停+SZ100) → ③ 数据(含5M) "
-          f"→ ④ 指数5m → ⑤ 同花顺 → ⑥ 明日名单 → ⑦ 重启UI ═══{R}")
+          f"→ ④ 周/月线 → ⑤ TPO_M5+ → ⑥ 指数5m → ⑦ 同花顺 → ⑧ 明日名单 → ⑨ 重启UI ═══{R}")
+    print(f"  {Y}默认策略：TPO_M5+（反抽过滤；主名单 strategy.json，另出 strategy_tpom5.json 对照）{R}")
     # ① 选策略/周期（5 秒倒计时默认 TPO_M5 + 12 个月；倒计时内按键转人工）
     chosen = _pipeline_choose()
     if chosen is None:
@@ -495,25 +579,33 @@ def _do_pipeline():
     except BaseException as exc:
         print(f"  {Y}!!!!! ③ 更新数据失败：{type(exc).__name__}: {exc}{R}")
 
-    # ④ 指数/宽基 5m 全量
-    print(f"\n  {C}{B}── ④ 指数/宽基 5m 全量 ──{R}")
+    # ④ 生成周线/月线（由 UPDATE_1D 的日线聚合；UPDATE_ALL 内已含 UPDATE_1D）
+    print(f"\n  {C}{B}── ④ 生成周线/月线（日线聚合）──{R}")
+    _pipeline_build_periods()
+
+    # ⑤ 生成 TPO_M5+（TPO_M5 + T-1 反抽过滤）
+    print(f"\n  {C}{B}── ⑤ 生成 TPO_M5+（T-1 反抽过滤）──{R}")
+    _pipeline_strategy_plus()
+
+    # ⑥ 指数/宽基 5m 全量
+    print(f"\n  {C}{B}── ⑥ 指数/宽基 5m 全量 ──{R}")
     _pipeline_export_index_5m()
 
-    # ⑤ 更新同花顺板块（使用第①步所选策略）
-    print(f"\n  {C}{B}── ⑤ 更新同花顺板块（策略：{strategy}）──{R}")
+    # ⑦ 更新同花顺板块（使用第①步所选策略）
+    print(f"\n  {C}{B}── ⑦ 更新同花顺板块（策略：{strategy}）──{R}")
     try:
         result = CMD_UPDATE_THS(strategy)
         if result:
             print(f"  {result}")
     except BaseException as exc:
-        print(f"  {Y}!!!!! ⑤ 更新同花顺失败：{type(exc).__name__}: {exc}{R}")
+        print(f"  {Y}!!!!! ⑥ 更新同花顺失败：{type(exc).__name__}: {exc}{R}")
 
-    # ⑥ 生成下一交易日名单
-    print(f"\n  {C}{B}── ⑥ 生成下一交易日名单 ──{R}")
+    # ⑧ 生成下一交易日名单（默认 TPO_M5+ → strategy.json；TPO_M5 对照 → strategy_tpom5.json）
+    print(f"\n  {C}{B}── ⑧ 生成下一交易日名单（默认 TPO_M5+；TPO_M5 对照）──{R}")
     _pipeline_next_day(day)
 
-    # ⑦ 重启新 UI 服务
-    print(f"\n  {C}{B}── ⑦ 重启新 UI 服务 ──{R}")
+    # ⑨ 重启新 UI 服务
+    print(f"\n  {C}{B}── ⑨ 重启新 UI 服务 ──{R}")
     _do_restart_ui()
 
     print(f"\n  {G}{B}── 一条龙更新结束（Gitee 默认关闭，需要时用菜单 6 上传）──{R}")
@@ -571,7 +663,7 @@ _MENU_GROUPS = (
      ("9", "重启服务器", "重启新 UI 服务（8765）并等待就绪")),
     (("6", "上传 Gitee", "提交改动并推送到 Gitee 仓库"),
      ("7", "上传 GitHub", "提交改动并推送到 GitHub 仓库")),
-    (("88", "一条龙更新", "先选策略 → 网页导出(涨停+SZ100) → 数据(含5M) → 指数5m → 同花顺 → 明日名单 → 重启UI"),),
+    (("88", "一条龙更新（默认策略 TPO_M5+）", "先选策略 → 网页导出(涨停+SZ100) → 数据(含5M) → 周/月线 → TPO_M5+ → 指数5m → 同花顺 → 明日名单(主=TPO_M5+/对照=TPO_M5) → 重启UI"),),
 )
 
 

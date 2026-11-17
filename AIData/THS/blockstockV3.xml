@@ -1,10 +1,12 @@
-<hevo version="5607" sort_list="25,27,23,">
+<hevo version="5636" sort_list="24,25,27,23,">
   <Block name="T" id="39" IsLock="false" IsNameChanged="false" IsSecuritiesChanged="true">
 ===T===
   </Block>
   <Block name="T-1" id="37" IsLock="false" IsNameChanged="false" IsSecuritiesChanged="true">
 ===T-1===
   </Block>
-  <Block name="TEST" id="35" IsNameChanged="true" />
+  <Block name="TEST" id="35" IsNameChanged="false" IsLock="true">
 ===TEST===
+  </Block>
+  <Block name="HIS" id="36" IsNameChanged="false" />
 </hevo>

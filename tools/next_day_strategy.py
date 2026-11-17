@@ -1,9 +1,14 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""下一交易日 TPO_M5 名单生成器（供新 UI「实时看盘」读取）。
+"""下一交易日名单生成器（供新 UI「实时看盘」读取）；**默认策略 = TPO_M5+**。
 
-用途：每日盘后（T-1 = 今日，数据已更新）计算 T-0 = 下一交易日 的 TPO_M5 名单，
-即「今晚尾盘买入、下个交易日卖出」的股票，写入 AIData/NEXT_DAY/strategy.json。
+用途：每日盘后（T-1 = 今日，数据已更新）计算 T-0 = 下一交易日 的名单，
+即「今晚尾盘买入、下个交易日卖出」的股票；默认写 AIData/NEXT_DAY/strategy.json（TPO_M5+ 口径）。
+
+默认 --strategy TPO_M5_PLUS（= TPO_M5 + T-1 二次过滤）：在 TPO_M5 候选基础上，检查
+买入日 B（= buyDate，今晚）所选首选的**原始日线**（vipdoc lday）：
+(收盘-最低)/最低 >= 3% → 当日空仓不买（输出 firstPick=null / buyList=[]，含 filter 字段）。
+--strategy TPO_M5 时输出 TPO_M5 原版对照（默认文件 AIData/NEXT_DAY/strategy_tpom5.json）。
 
 选股条件与 SZ200Strategy 的 TPO_M5 完全一致（T-0 视角）：
   T-3：涨停 is_top=1 且首板 lian_ban=1 且放量 is_volume_up=1
@@ -25,8 +30,9 @@
   generatedAt / buyDate(T-1) / forTradeDate(T-0) / strategy / env / firstPick / buyList / candidates
 
 用法：
-  python tools/next_day_strategy.py                    # 默认 T-1=今天
+  python tools/next_day_strategy.py                    # 默认 T-1=今天（TPO_M5+ → strategy.json）
   python tools/next_day_strategy.py --buy-date 20261103
+  python tools/next_day_strategy.py --strategy TPO_M5 --out strategy_tpom5.json   # TPO_M5 对照
   python tools/next_day_strategy.py --dry-run          # 只打印计划
   python tools/next_day_strategy.py --verbose          # 打印诊断
 
@@ -48,12 +54,17 @@ AIDATA = os.path.join(ROOT, "AIData")
 DIR_1D = os.path.join(AIDATA, "1D")
 DIR_INDEX_5M = os.path.join(AIDATA, "INDEX_5M")
 OUT_DIR = os.path.join(AIDATA, "NEXT_DAY")
-OUT_FILE = os.path.join(OUT_DIR, "strategy.json")
+OUT_FILE = os.path.join(OUT_DIR, "strategy.json")            # 主名单（默认 TPO_M5+）
+OUT_FILE_TPOM5 = os.path.join(OUT_DIR, "strategy_tpom5.json")  # TPO_M5 对照
 
 TDX_PLUGIN = os.environ.get("TDX_PLUGIN_PATH", r"C:\new_tdx64\PYPlugins\user")
 
 STRATEGY = "TPO_M5"
+STRATEGY_PLUS = "TPO_M5_PLUS"
+STRATEGIES = (STRATEGY, STRATEGY_PLUS)
+DEFAULT_STRATEGY = STRATEGY_PLUS  # 默认策略 = TPO_M5+（主名单写 strategy.json）
 MAX_RATIO = 3.0
+REBOUND_MAX = 0.03          # TPO_M5+：买入日 (收-低)/低 ≥ 3% → 当日空仓
 MARKET_MIN = 2e10          # 200 亿
 MARKET_MAX = 1.3e11        # 1300 亿
 
@@ -251,6 +262,40 @@ def _daily_index_closes(code: str) -> list[tuple[str, float]]:
     return [(d, daily[d]) for d in sorted(daily)]
 
 
+_LDAY_BARS_CACHE: dict[str, dict[str, tuple[float, float, float, float]]] = {}
+
+
+def _lday_bars(code: str) -> dict[str, tuple[float, float, float, float]]:
+    """vipdoc lday 原始日线 → {YYYYMMDD: (open, high, low, close)}（TPO_M5+ 过滤用）。"""
+    code = str(code or "").upper()
+    cached = _LDAY_BARS_CACHE.get(code)
+    if cached is not None:
+        return cached
+    mkt = "sh" if code.endswith(".SH") else ("sz" if code.endswith(".SZ") else "bj")
+    base = os.path.join(os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc"),
+                        mkt, "lday", mkt + code[:6])
+    raw = None
+    for ext in (".day", ".lday"):
+        try:
+            raw = open(base + ext, "rb").read()
+            break
+        except OSError:
+            continue
+    out: dict[str, tuple[float, float, float, float]] = {}
+    if raw:
+        for i in range(len(raw) // 32):
+            try:
+                date, op, hi, lo, cl, _amt, _vol, _r = struct.unpack("<IIIIIfII", raw[i * 32:(i + 1) * 32])
+            except struct.error:
+                continue
+            y, rem = date // 10000, date % 10000
+            mo, da = rem // 100, rem % 100
+            if 1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31 and op > 0 and cl > 0:
+                out[f"{y}{mo:02d}{da:02d}"] = (op / 100.0, hi / 100.0, lo / 100.0, cl / 100.0)
+    _LDAY_BARS_CACHE[code] = out
+    return out
+
+
 def compute_env(buy_date: str) -> dict:
     """新 B+ 环境（3 指数）：沪深300 上、创业板指 上、中证银行 下 → 好。"""
     env_indexes = [("000300.SH", "沪深300"), ("399006.SZ", "创业板指"), ("399986.SZ", "中证银行")]
@@ -287,7 +332,7 @@ def compute_env(buy_date: str) -> dict:
             "rule": "S6 三指数数据不足 → 环境不可用", "details": details}
 
 
-def generate(buy_date: str) -> dict:
+def generate(buy_date: str, strategy: str = DEFAULT_STRATEGY) -> dict:
     dates = load_trading_dates()
     dates, pos = build_window(buy_date, dates)
     t1 = buy_date
@@ -365,17 +410,46 @@ def generate(buy_date: str) -> dict:
     else:
         first_pick = None
 
+    # ===== TPO_M5+：T-1（买入日 B）二次过滤 =====
+    # 规则（用户拍板）：买入日 B 原始日线 (收盘-最低)/最低 >= REBOUND_MAX(3%) → 当日空仓不买
+    filter_info = None
+    if strategy == STRATEGY_PLUS:
+        filter_info = {"applied": True, "threshold": REBOUND_MAX, "hit": False,
+                       "code": None, "rebound": None,
+                       "rule": "买入日(收盘-最低)/最低 >= 3% → 当日空仓"}
+        if first_pick is not None:
+            code = first_pick["code"]
+            bar = _lday_bars(code).get(t1)
+            filter_info["code"] = code
+            if bar is None:
+                filter_info["hit"] = True
+                filter_info["note"] = f"缺 {code} 原始日线，保守空仓"
+            else:
+                _op, _hi, lo, cl = bar
+                rebound = (cl - lo) / lo if lo > 0 else 0.0
+                filter_info["rebound"] = round(rebound, 6)
+                if rebound >= REBOUND_MAX:
+                    filter_info["hit"] = True
+        if filter_info["hit"]:
+            log(f"[TPO_M5+] 命中 T-1 过滤（{filter_info.get('code')} "
+                f"rebound={filter_info.get('rebound')}）→ 当日空仓")
+            first_pick = None
+            picks_all = []
+            candidates = []
+
     result = {
         "generatedAt": dt.datetime.now().isoformat(timespec="seconds"),
         "buyDate": t1,
         "forTradeDate": for_trade_date,
         "approx": approx,
-        "strategy": STRATEGY,
+        "strategy": strategy,
         "env": compute_env(t1),
         "firstPick": first_pick,
         "buyList": picks_all,
         "candidates": candidates,
     }
+    if filter_info is not None:
+        result["filter"] = filter_info
     log(f"[4/4] 首选={first_pick['code'] + ' ' + first_pick['name'] if first_pick else '空仓'}，"
         f"buyList={len(picks_all)} 只，candidates={len(candidates)} 只")
     return result
@@ -386,10 +460,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    parser = argparse.ArgumentParser(description="下一交易日 TPO_M5 名单生成器")
+    parser = argparse.ArgumentParser(description="下一交易日 TPO_M5 / TPO_M5+ 名单生成器")
     parser.add_argument("--buy-date", default=dt.date.today().strftime("%Y%m%d"),
                         help="T-1 买入日（默认今天，数据须已更新）")
-    parser.add_argument("--out", default=OUT_FILE, help="输出 json 路径")
+    parser.add_argument("--strategy", default=DEFAULT_STRATEGY, choices=list(STRATEGIES),
+                        help="策略：TPO_M5_PLUS（默认）或 TPO_M5（原版对照）")
+    parser.add_argument("--out", default="",
+                        help="输出 json 路径（默认 TPO_M5_PLUS→strategy.json；TPO_M5→strategy_tpom5.json）")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划，不写文件")
     parser.add_argument("--verbose", action="store_true", help="打印诊断日志")
     args = parser.parse_args(argv)
@@ -397,6 +474,12 @@ def main(argv: list[str] | None = None) -> int:
     global _log_enabled
     _log_enabled = args.verbose or args.dry_run
 
+    if args.out:
+        out_path = args.out
+    elif args.strategy == STRATEGY:
+        out_path = OUT_FILE_TPOM5  # TPO_M5 原版 → 对照文件
+    else:
+        out_path = OUT_FILE        # 默认 TPO_M5+ → 主名单
     buy_date = args.buy_date.replace("-", "").strip()
     if len(buy_date) != 8 or not buy_date.isdigit():
         print(f"[错误] --buy-date 需为 YYYYMMDD：{args.buy_date}")
@@ -408,7 +491,8 @@ def main(argv: list[str] | None = None) -> int:
             dates, _pos = build_window(buy_date, dates)
             nxt, approx = next_trading_day(buy_date, dates)
             print(f"[dry-run] T-1={buy_date}，将生成 forTradeDate={nxt}"
-                  + ("（下一工作日近似）" if approx else "") + f" 的 {STRATEGY} 名单 → {args.out}")
+                  + ("（下一工作日近似）" if approx else "")
+                  + f" 的 {args.strategy} 名单 → {out_path}")
             try:
                 env = compute_env(buy_date)
                 print(f"[dry-run] 环境：{env['t1']}（above={env['above']}/{env['total']}，日期 {env['date']}）")
@@ -416,14 +500,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[dry-run] 环境计算跳过：{type(exc).__name__}: {exc}")
             return 0
 
-        result = generate(buy_date)
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        tmp = args.out + ".tmp"
+        result = generate(buy_date, args.strategy)
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        tmp = out_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(result, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, args.out)
+        os.replace(tmp, out_path)
         summary = {
             "ok": True,
+            "strategy": result.get("strategy"),
             "buyDate": result["buyDate"],
             "forTradeDate": result["forTradeDate"],
             "approx": result["approx"],
@@ -431,7 +516,8 @@ def main(argv: list[str] | None = None) -> int:
             "buyListCount": len(result["buyList"]),
             "candidatesCount": len(result["candidates"]),
             "env": result["env"],
-            "out": os.path.abspath(args.out),
+            "filter": result.get("filter"),
+            "out": os.path.abspath(out_path),
         }
         print("NEXT_DAY_JSON " + json.dumps(summary, ensure_ascii=False))
         return 0
