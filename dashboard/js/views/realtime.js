@@ -2,9 +2,9 @@
  * tqcenter 快照 2s 轮询；K 线数据来自 /api/realtime/kline（TDX vipdoc lc5 + 日线 MA）。
  * 只做行情与判断，不接 miniQMT、不下单。
  */
-import { h, clear, fmt, pct, n, toast, modalConfirm } from '../util.js?v=20261106bd';
-import { API } from '../api.js?v=20261106bd';
-import { RealtimeDualChart } from '../realtime_dual.js?v=20261106bd';
+import { h, clear, fmt, pct, n, toast, modalConfirm } from '../util.js?v=20261106bg';
+import { API } from '../api.js?v=20261106bg';
+import { RealtimeDualChart } from '../realtime_dual.js?v=20261106bg';
 
 const REFRESH_MS = 2000;
 const KLINE_REFRESH_MS = 15000;

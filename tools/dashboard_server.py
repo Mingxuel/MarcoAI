@@ -101,6 +101,8 @@ def safe_strategies():
             out = list(BD.get_strategies() or [])
     except BaseException as exc:  # noqa: BLE001
         print(f"[backend] get_strategies failed: {type(exc).__name__}: {exc}")
+    # 只暴露真正的策略目录（排除 _reports / 以 _ 或 . 开头的辅助目录）
+    out = [s for s in out if isinstance(s, str) and s and not s.startswith(("_", "."))]
     if not out:
         out = ["TPO_M5"]
     # 新策略 TPO_M5+：数据目录由盘后生成；存在目录才暴露，避免空选项报错
@@ -1318,6 +1320,164 @@ def get_jgd(refresh=False):
 
     total_orders = len(data)
     cancel_ratio = (cancel_count + waste_count) / total_orders * 100 if total_orders else 0.0
+
+    # ---- 超短线作战视角聚合 ----
+    def _mins(t):
+        try:
+            hh, mm = str(t or "").split(":")[:2]
+            return int(hh) * 60 + int(mm)
+        except (TypeError, ValueError):
+            return None
+
+    def _buy_ultra_bucket(t):
+        mins = _mins(t)
+        if mins is None:
+            return "未知"
+        if 9 * 60 + 30 <= mins < 9 * 60 + 35:
+            return "09:30-09:35"
+        if mins < 10 * 60 + 30:
+            return "09:35-10:30"
+        if mins < 13 * 60:
+            return "10:30-13:00"
+        if mins < 14 * 60 + 30:
+            return "13:00-14:30"
+        return "14:30-15:00"
+
+    def _sell_ultra_bucket(t):
+        mins = _mins(t)
+        if mins is None:
+            return "未知"
+        if 9 * 60 + 30 <= mins < 9 * 60 + 35:
+            return "09:30-09:35"
+        if mins < 10 * 60:
+            return "09:35-10:00"
+        if mins < 14 * 60 + 55:
+            return "10:00-14:55"
+        return "14:55后"
+
+    def _bucket_agg(field, labels):
+        out = []
+        for label in labels:
+            rs = [r for r in rounds if (r.get(field) or "未知") == label]
+            n = len(rs)
+            pnl = sum(r["pnl"] for r in rs)
+            out.append({
+                "label": label, "rounds": n,
+                "pnl": round(pnl, 2),
+                "avgPct": round(sum(r["pct"] for r in rs) / n, 3) if n else 0.0,
+                "winRate": round(sum(1 for r in rs if r["pnl"] > 0) / n * 100, 2) if n else 0.0,
+            })
+        return out
+
+    buy_labels = ["09:30-09:35", "09:35-10:30", "10:30-13:00", "13:00-14:30", "14:30-15:00", "未知"]
+    sell_labels = ["09:30-09:35", "09:35-10:00", "10:00-14:55", "14:55后", "未知"]
+    for r in rounds:
+        r["buyUltraBucket"] = _buy_ultra_bucket(r.get("buyTime"))
+        r["sellBucket"] = _sell_ultra_bucket(r.get("sellTime"))
+    buy_time = _bucket_agg("buyUltraBucket", buy_labels)
+    sell_time = _bucket_agg("sellBucket", sell_labels)
+    hold_labels = ["1天", "2-3天", "4-10天", ">10天", "持有未知"]
+    hold_stats = _bucket_agg("holdBucket", hold_labels)
+    weekdays = ["周一", "周二", "周三", "周四", "周五"]
+    weekday = []
+    for i, wd in enumerate(weekdays):
+        rs = []
+        for r in rounds:
+            try:
+                d = _dt.datetime.strptime(r["buyDate"], "%Y%m%d").date()
+            except (TypeError, ValueError):
+                continue
+            if d.weekday() == i:
+                rs.append(r)
+        n = len(rs)
+        weekday.append({
+            "label": wd, "rounds": n,
+            "pnl": round(sum(r["pnl"] for r in rs), 2),
+            "avgPct": round(sum(r["pct"] for r in rs) / n, 3) if n else 0.0,
+            "winRate": round(sum(1 for r in rs if r["pnl"] > 0) / n * 100, 2) if n else 0.0,
+        })
+    # 行为指标
+    def mins_of(t):
+        try:
+            hh, mm = str(t or "").split(":")[:2]
+            return int(hh) * 60 + int(mm)
+        except (TypeError, ValueError):
+            return None
+    intraday = [r for r in rounds if (mins_of(r.get("buyTime")) is not None
+                                      and 10 * 60 + 30 <= mins_of(r.get("buyTime")) < 14 * 60 + 30)]
+    tail = [r for r in rounds if (mins_of(r.get("buyTime")) is not None
+                                  and mins_of(r.get("buyTime")) >= 14 * 60 + 30)]
+    chase = [r for r in rounds if r.get("posLabel") == "追高" or r.get("dayBand") in ("打板", "追涨")]
+    avgdown = [r for r in rounds if r.get("buyAdd") == "摊平"]
+    by_day = {}
+    for t in actual:
+        by_day[t["date"]] = by_day.get(t["date"], 0) + 1
+    daily_counts = list(by_day.values()) or [0]
+    behavior = {
+        "intradayRounds": len(intraday), "intradayPnl": round(sum(r["pnl"] for r in intraday), 2),
+        "intradayRatio": round(len(intraday) / len(rounds) * 100, 2) if rounds else 0.0,
+        "tailRounds": len(tail), "tailPnl": round(sum(r["pnl"] for r in tail), 2),
+        "chaseRounds": len(chase), "chasePnl": round(sum(r["pnl"] for r in chase), 2),
+        "avgDownRounds": len(avgdown), "avgDownPnl": round(sum(r["pnl"] for r in avgdown), 2),
+        "cancelRate": round(cancel_ratio, 2),
+        "avgTradesPerDay": round(len(actual) / max(1, len(by_day)), 2),
+        "maxTradesPerDay": max(daily_counts),
+        "avgRoundsPerDay": round(len(rounds) / max(1, len(by_day)), 2),
+        "days": len(by_day),
+    }
+    # 可执行规则 + 3条最该改
+    def _sum(rs):
+        return round(sum(r["pnl"] for r in rs), 2)
+    non_intraday = [r for r in rounds if r not in intraday]
+    low_pos = [r for r in rounds if r.get("posLabel") == "低吸"]
+    non_avg = [r for r in rounds if r.get("buyAdd") != "摊平"]
+    one_day = [r for r in rounds if r.get("holdBucket") == "1天"]
+    long_hold = [r for r in rounds if r.get("holdBucket") in ("4-10天", ">10天")]
+    sell_best = max(sell_time, key=lambda x: x["pnl"])
+    sell_worst = min(sell_time, key=lambda x: x["pnl"])
+    rules = []
+    rules.append({
+        "action": "把盘中买入（10:30-14:30）改为14:30后/尾盘确认",
+        "effect": f"盘中买入 {len(intraday)} 回合 {_sum(intraday):+.0f}元；尾盘买入 {len(tail)} 回合 {_sum(tail):+.0f}元；盘中胜率 {sum(1 for r in intraday if r['pnl']>0)/max(1,len(intraday))*100:.1f}%",
+        "tone": "bad" if _sum(intraday) < _sum(tail) else "warn",
+    })
+    def _avg(rs):
+        return _sum(rs) / len(rs) if rs else 0.0
+    rules.append({
+        "action": "控制追高，优先回踩低吸/中位" if _sum(chase) >= 0 else "禁止追高，只做回踩低吸/中位",
+        "effect": f"追高 {len(chase)} 回合 {_sum(chase):+.0f}元（均{_avg(chase):+.0f}/回合）；低吸 {len(low_pos)} 回合 {_sum(low_pos):+.0f}元（均{_avg(low_pos):+.0f}/回合）",
+        "tone": "bad" if _sum(chase) < 0 else "warn",
+    })
+    rules.append({
+        "action": "禁止亏损摊平，只在盈利仓加仓",
+        "effect": f"摊平 {len(avgdown)} 回合 {_sum(avgdown):+.0f}元（均{_avg(avgdown):+.0f}/回合）；非摊平 {len(non_avg)} 回合 {_sum(non_avg):+.0f}元（均{_avg(non_avg):+.0f}/回合）",
+        "tone": "bad" if _sum(avgdown) < 0 else "warn",
+    })
+    rules.append({
+        "action": "只做1天隔日超短，4天以上降级/时间止损",
+        "effect": f"1天 {len(one_day)} 回合 {_sum(one_day):+.0f}元（均{_avg(one_day):+.0f}/回合）；4天以上 {len(long_hold)} 回合 {_sum(long_hold):+.0f}元（均{_avg(long_hold):+.0f}/回合）",
+        "tone": "bad" if _sum(long_hold) < _sum(one_day) else "warn",
+    })
+    rules.append({
+        "action": "卖出集中在表现最好的时点，避免弱势时点硬扛",
+        "effect": f"卖出最优 {sell_best['label']} {sell_best['rounds']}回合 {sell_best['pnl']:+.0f}元；最差 {sell_worst['label']} {sell_worst['rounds']}回合 {sell_worst['pnl']:+.0f}元",
+        "tone": "info",
+    })
+    # 诊断卡：取影响最大的3条规则
+    order = {"bad": 0, "warn": 1, "info": 2}
+    ordered_rules = sorted(rules[:4], key=lambda x: order.get(x.get("tone"), 3))
+    diagnosis_cards = []
+    for x in ordered_rules:
+        if len(diagnosis_cards) >= 3:
+            break
+        diagnosis_cards.append({"title": x["action"], "evidence": x["effect"],
+                                "tone": x["tone"]})
+    ultra = {
+        "buyTime": buy_time, "sellTime": sell_time, "hold": hold_stats, "weekday": weekday,
+        "behavior": behavior, "diagnosis": diagnosis_cards, "rules": rules,
+        "note": "超短线作战视角：按买入/卖出时点、持有天数、星期与行为统计；规则化推断，非主观标签。",
+    }
+
     # 自动分析
     report = []
     if by_stock:
@@ -1367,6 +1527,7 @@ def get_jgd(refresh=False):
         "patterns": patterns, "goodPatterns": good_patterns, "badPatterns": bad_patterns,
         "goodEvidence": evidence_good, "badEvidence": evidence_bad,
         "diagnosis": diagnosis[:5], "patternNote": "规则化推断（时点/涨幅/区间位置/持有期/加减仓/重复）",
+        "ultra": ultra,
     }
     _JGD_CACHE["mtime"] = mtime
     _JGD_CACHE["payload"] = payload
@@ -1543,6 +1704,23 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = unquote(parsed.path or "/")
         try:
+            if path == "/api/ths/test-block-all":
+                try:
+                    body = self._read_json_body()
+                except BaseException as exc:  # noqa: BLE001
+                    self._send_error_json(400, f"请求体解析失败: {exc}")
+                    return
+                strategy = str((body or {}).get("strategy") or "TPO_M5").strip() or "TPO_M5"
+                mod = _ths_test_module()
+                if mod is None:
+                    self._send_error_json(503, "ths_test_block 模块不可用")
+                    return
+                try:
+                    res = mod.add_all_to_test(strategy, restart=True)
+                    self._send_json(res)
+                except BaseException as exc:  # noqa: BLE001
+                    self._send_error_json(400, f"{type(exc).__name__}: {exc}")
+                return
             if path == "/api/ths/test-block":
                 try:
                     body = self._read_json_body()
@@ -1712,6 +1890,17 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             strategy = _q1(query, "strategy") or (safe_strategies() or ["TPO_M5"])[0]
             refresh = _truthy(_q1(query, "refresh"))
             self._send_json(get_picks(strategy, refresh=refresh))
+            return
+        if path == "/api/ths/test-block-all":
+            strategy = (_q1(query, "strategy") or "TPO_M5").strip() or "TPO_M5"
+            mod = _ths_test_module()
+            if mod is None:
+                self._send_error_json(503, "ths_test_block 模块不可用")
+                return
+            try:
+                self._send_json(mod.preview_all_to_test(strategy))
+            except BaseException as exc:  # noqa: BLE001
+                self._send_error_json(400, f"{type(exc).__name__}: {exc}")
             return
         if path == "/api/kline":
             code = (_q1(query, "code") or "").strip().upper()

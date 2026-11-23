@@ -11,12 +11,61 @@ import subprocess
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STRATEGY_DIR = os.path.join(ROOT, "AIData", "STRATEGY", "TPO_M5")
+STRATEGY_ROOT = os.path.join(ROOT, "AIData", "STRATEGY")
+STRATEGY_DIR = os.path.join(STRATEGY_ROOT, "TPO_M5")
 TEMPLATE = os.path.join(ROOT, "AIData", "THS", "blockstockV3.xml")
 TARGET_DIR = os.environ.get("THS_TARGET_DIR", r"C:\同花顺远航版\bin\users\狗蛋儿家的金")
 TARGET = os.path.join(TARGET_DIR, "blockstockV3.xml")
 LAUNCHER = r"C:\同花顺远航版\bin\hexinlauncher.exe"
 THS_PROCESSES = ["hexinlauncher.exe", "hexin.exe", "happ.exe", "hxdaemonprocess.exe"]
+
+
+def _read_auto(fp):
+    raw = open(fp, "rb").read()
+    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1", "ignore")
+
+
+def _code_of_line(line):
+    parts = line.strip().split("|")
+    if not parts:
+        return None
+    code = parts[0].strip().upper()
+    return code if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code) else None
+
+
+def all_strategy_codes(strategy="TPO_M5"):
+    """每个策略文件第一行（rows[0]）跨全部历史日期，按最近买入倒序、代码去重。"""
+    strategy = str(strategy or "TPO_M5").strip() or "TPO_M5"
+    folder = os.path.join(STRATEGY_ROOT, strategy)
+    if not os.path.isdir(folder):
+        raise ValueError(f"策略目录不存在: {folder}")
+    seen = set()
+    codes = []
+    dates = []
+    for name in sorted(os.listdir(folder), reverse=True):
+        if len(name) != 8 or not name.isdigit():
+            continue
+        fp = os.path.join(folder, name)
+        try:
+            if not os.path.isfile(fp) or os.path.getsize(fp) <= 2:
+                continue
+            lines = [x for x in _read_auto(fp).splitlines() if x.strip()]
+        except OSError:
+            continue
+        if not lines:
+            continue
+        code = _code_of_line(lines[0])
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        codes.append(code)
+        dates.append(name)
+    return codes, dates
 
 
 def month_codes(month):
@@ -102,9 +151,8 @@ def _restart_ths():
         return False, "；".join(log + [f"启动失败: {type(exc).__name__}: {exc}"])
 
 
-def add_month_to_test(month, restart=True):
-    codes = month_codes(month)
-    raw = build_xml(month, codes)
+def _write_test(codes, restart=True):
+    raw = build_xml("", codes)
     if not os.path.isdir(TARGET_DIR):
         raise ValueError(f"同花顺目标目录不存在: {TARGET_DIR}")
     os.makedirs(TARGET_DIR, exist_ok=True)
@@ -114,12 +162,25 @@ def add_month_to_test(month, restart=True):
                 open(TARGET, encoding="utf-8", newline="").read())
         except OSError:
             pass
-    with open(TARGET, "w", encoding="utf-8", newline="") as f:
+    tmp = TARGET + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(raw)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, TARGET)
     restarted = False
     restart_detail = "未重启（restart=false）"
     if restart:
         restarted, restart_detail = _restart_ths()
+    return bool(restarted), restart_detail
+
+
+def add_month_to_test(month, restart=True):
+    codes = month_codes(month)
+    restarted, restart_detail = _write_test(codes, restart=restart)
     return {
         "ok": True,
         "month": month,
@@ -128,4 +189,22 @@ def add_month_to_test(month, restart=True):
         "target": TARGET,
         "restarted": bool(restarted),
         "restartDetail": restart_detail,
+    }
+
+
+def preview_all_to_test(strategy="TPO_M5"):
+    codes, dates = all_strategy_codes(strategy)
+    return {
+        "ok": True, "strategy": strategy, "count": len(codes),
+        "codes": codes[:20], "dates": len(set(dates)), "target": TARGET,
+    }
+
+
+def add_all_to_test(strategy="TPO_M5", restart=True):
+    codes, dates = all_strategy_codes(strategy)
+    restarted, restart_detail = _write_test(codes, restart=restart)
+    return {
+        "ok": True, "strategy": strategy, "count": len(codes),
+        "codes": codes[:20], "dates": len(set(dates)), "target": TARGET,
+        "restarted": bool(restarted), "restartDetail": restart_detail,
     }

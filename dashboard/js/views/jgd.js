@@ -1,7 +1,7 @@
 /* 交割单：左 K 线 + 右按股票分组；原月度图表/报告收在下方折叠 */
-import { h, clear, fmt } from '../util.js?v=20261106bd';
-import { API } from '../api.js?v=20261106bd';
-import { WorkspaceView } from './workspace.js?v=20261106bd';
+import { h, clear, fmt } from '../util.js?v=20261106bg';
+import { API } from '../api.js?v=20261106bg';
+import { WorkspaceView } from './workspace.js?v=20261106bg';
 
 const MONTH_ALL = '__all__';
 const money = (v) => `${Number(v) >= 0 ? '+' : ''}${fmt(Number(v || 0), 2)}`;
@@ -82,6 +82,53 @@ const tradeTs = (t) => {
         +(hm[0] || 0), +(hm[1] || 0), +(hm[2] || 0)) / 1000;
 };
 
+function svgBucketBars(rows, valueKey, titleFmt) {
+    if (!rows || !rows.length) return '<div class="jgd-empty">暂无数据</div>';
+    const W = 620, H = 180, pad = 30;
+    const vals = rows.map((r) => Number(r[valueKey]) || 0);
+    const maxAbs = Math.max(1, ...vals.map((v) => Math.abs(v)));
+    const zero = H / 2;
+    const step = (W - pad * 2) / rows.length;
+    const bw = step * 0.58;
+    let bars = '';
+    rows.forEach((r, i) => {
+        const v = Number(r[valueKey]) || 0;
+        const hgt = (Math.abs(v) / maxAbs) * (H / 2 - 28);
+        const cx = pad + step * i + step / 2;
+        const y = v >= 0 ? zero - hgt : zero;
+        bars += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, hgt).toFixed(1)}" fill="${v >= 0 ? '#ef4444' : '#22c55e'}" opacity=".82"><title>${r.label} ${titleFmt(r)}</title></rect>`;
+        bars += `<text x="${cx.toFixed(1)}" y="${H - 5}" fill="#94a3b8" font-size="9" text-anchor="middle">${r.label}</text>`;
+        bars += `<text x="${cx.toFixed(1)}" y="${(v >= 0 ? y - 3 : y + hgt + 11).toFixed(1)}" fill="${v >= 0 ? '#fca5a5' : '#86efac'}" font-size="8.5" text-anchor="middle">${v >= 0 ? '+' : ''}${v.toFixed(v % 1 ? 2 : 0)}</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" class="jgd-svg" preserveAspectRatio="none">
+      <line x1="${pad}" y1="${zero}" x2="${W - pad}" y2="${zero}" stroke="#475569"/>${bars}</svg>`;
+}
+
+function svgWeekday(rows) {
+    if (!rows || !rows.length) return '<div class="jgd-empty">暂无数据</div>';
+    const W = 620, H = 180, pad = 30;
+    const step = (W - pad * 2) / rows.length;
+    const bw = step * 0.55;
+    const maxPnl = Math.max(1, ...rows.map((r) => Math.abs(Number(r.pnl) || 0)));
+    let bars = '';
+    rows.forEach((r, i) => {
+        const wr = Number(r.winRate) || 0;
+        const pnl = Number(r.pnl) || 0;
+        const hgt = (wr / 100) * (H - 66);
+        const cx = pad + step * i + step / 2;
+        const y = H - 32 - hgt;
+        bars += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, hgt).toFixed(1)}" fill="#60a5fa" opacity=".78"><title>${r.label} 胜率 ${wr.toFixed(1)}% / ${pnl >= 0 ? '+' : ''}${pnl.toFixed(0)}元</title></rect>`;
+        bars += `<text x="${cx.toFixed(1)}" y="${(y - 4).toFixed(1)}" fill="#94a3b8" font-size="9" text-anchor="middle">${wr.toFixed(0)}%</text>`;
+        bars += `<text x="${cx.toFixed(1)}" y="${(H - 6)}" fill="#94a3b8" font-size="9" text-anchor="middle">${r.label}</text>`;
+        bars += `<text x="${cx.toFixed(1)}" y="${(H - 19)}" fill="${pnl >= 0 ? '#fca5a5' : '#86efac'}" font-size="8" text-anchor="middle">${pnl >= 0 ? '+' : ''}${(pnl / 1000).toFixed(1)}k</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" class="jgd-svg" preserveAspectRatio="none">${bars}</svg>`;
+}
+
+function svgHold(rows) {
+    return svgBucketBars(rows, 'pnl', (r) => `${r.rounds}回合 ${r.pnl >= 0 ? '+' : ''}${r.pnl.toFixed(0)}元`);
+}
+
 export class JgdView {
     constructor(root, ctx) {
         this.root = root;
@@ -121,6 +168,15 @@ export class JgdView {
         this.histEl = h('div', { class: 'jgd-chart-body' });
         this.topEl = h('div', { class: 'jgd-top-body' });
         this.reportEl = h('div', { class: 'jgd-report' });
+        this.metricsFold = h('details', { class: 'jgd-metrics-fold' },
+            h('summary', {}, '原指标卡（9项，点击展开）'), this.metricsEl);
+        this.ultraDiagEl = h('div', { class: 'jgd-ultra-diag' });
+        this.ultraChartsEl = h('div', { class: 'jgd-ultra-charts' });
+        this.ultraRulesEl = h('div', { class: 'jgd-ultra-rules' });
+        this.ultraEl = h('div', { class: 'panel-block jgd-ultra-panel' },
+            h('div', { class: 'panel-head' }, '超短线作战诊断', h('span', { class: 'hint' }, '按买卖时点 / 持有天数 / 星期 / 行为统计，规则化推断')),
+            h('div', { class: 'jgd-ultra-body' },
+                this.ultraDiagEl, this.ultraChartsEl, this.ultraRulesEl));
         this.patternTableEl = h('div', { class: 'jgd-pattern-scroll' });
         this.goodEl = h('div', { class: 'jgd-pattern-list good' });
         this.badEl = h('div', { class: 'jgd-pattern-list bad' });
@@ -132,7 +188,7 @@ export class JgdView {
                 h('div', { class: 'jgd-pattern-main' }, this.patternTableEl),
                 h('div', { class: 'jgd-pattern-side' }, this.goodEl, this.badEl, this.diagEl)));
         this.extraEl = h('details', { class: 'jgd-extra' },
-            h('summary', {}, '原月度图表与自动分析（展开）'),
+            h('summary', {}, '原月度图表（历史保留，展开）'),
             h('div', { class: 'jgd-extra-body' },
                 h('div', { class: 'jgd-grid' },
                     h('div', { class: 'panel-block jgd-chart-panel' },
@@ -142,16 +198,14 @@ export class JgdView {
                     h('div', { class: 'panel-block jgd-chart-panel' },
                         h('div', { class: 'panel-head' }, '单笔收益分布'), this.histEl),
                     h('div', { class: 'panel-block jgd-side-panel' },
-                        h('div', { class: 'panel-head' }, 'Top 10 盈利 / 亏损回合'), this.topEl),
-                    h('div', { class: 'panel-block jgd-side-panel' },
-                        h('div', { class: 'panel-head' }, '自动分析报告'), this.reportEl))));
+                        h('div', { class: 'panel-head' }, 'Top 10 盈利 / 亏损回合'), this.topEl))));
         this.pageEl = h('div', { class: 'view-pad jgd-page' },
             h('div', { class: 'page-head' },
                 h('div', {}, h('div', { class: 'page-title' }, '交割单'),
-                    h('div', { class: 'page-sub' }, '毛收益（无手续费） · 左K线买卖点 · 右按股票分组 · 模式为规则化推断（时间/涨幅/持有期/补仓，非主观标签）')),
+                    h('div', { class: 'page-sub' }, '超短线作战视角 · 毛收益（无手续费） · 左K线买卖点 · 右按股票分组 · 规则化推断（时点/持有/行为）')),
                 h('div', { class: 'spacer' }),
                 h('div', { class: 'jgd-controls' }, h('span', { class: 'tool-label' }, '月份'), this.monthSel, this.refreshBtn)),
-            this.noteEl, this.metricsEl,
+            this.noteEl, this.metricsFold,
             h('div', { class: 'jgd-kline-split' },
                 h('div', { class: 'panel-block jgd-kline-panel' },
                     h('div', { class: 'panel-head' }, 'K 线（买 B↑ 红 / 卖 S↓ 绿）', h('span', { class: 'hint' }, '默认 5m 最近约 10 个交易日 · 可切 1D')),
@@ -161,7 +215,7 @@ export class JgdView {
                         h('span', { class: 'hint' }, '点组头切股 · 点成交定位'),
                         h('div', { class: 'jgd-sort' }, this.sortBtns.recent, this.sortBtns.pnl)),
                     this.groupMeta, this.groupHost)),
-            this.patternEl,
+            this.ultraEl,
             this.extraEl);
         this.root.appendChild(this.pageEl);
     }
@@ -191,6 +245,7 @@ export class JgdView {
             this._renderMetrics();
             this._renderCharts();
             this._renderPatterns();
+            this._renderUltra();
             this._renderReport();
             this._renderGroups();
             this._ensureWorkspace();
@@ -402,6 +457,39 @@ export class JgdView {
         const ts = this._tradeMarkerTime(panel, trade);
         if (ts == null || !panel.chart) return;
         try { panel.chart.setVisibleByTime(ts - 3600, ts + 3600); } catch (e) { /* ignore */ }
+    }
+
+    _renderUltra() {
+        const u = (this.data && this.data.ultra) || {};
+        clear(this.ultraDiagEl);
+        const cards = u.diagnosis || [];
+        cards.slice(0, 3).forEach((c, i) => {
+            this.ultraDiagEl.appendChild(h('div', { class: 'jgd-ultra-card ' + (c.tone || 'bad') },
+                h('div', { class: 'num' }, `0${i + 1}`),
+                h('div', { class: 'body' },
+                    h('div', { class: 'title' }, c.title),
+                    h('div', { class: 'evidence' }, c.evidence))));
+        });
+        clear(this.ultraChartsEl);
+        const chart = (title, sub, svg) => h('div', { class: 'jgd-ultra-chart' },
+            h('div', { class: 'jgd-ultra-chart-title' }, title, h('span', {}, sub)),
+            h('div', { class: 'jgd-ultra-chart-body', html: svg }));
+        this.ultraChartsEl.appendChild(chart('买入时点 vs 平均收益', '按买入成交时间', svgBucketBars(u.buyTime, 'avgPct', (r) => `${r.rounds}回合 均${r.avgPct.toFixed(2)}%`)));
+        this.ultraChartsEl.appendChild(chart('卖出时点 vs 平均收益', '按卖出成交时间', svgBucketBars(u.sellTime, 'avgPct', (r) => `${r.rounds}回合 均${r.avgPct.toFixed(2)}%`)));
+        this.ultraChartsEl.appendChild(chart('持有天数 vs 累计盈亏', '按 FIFO 回合', svgHold(u.hold || [])));
+        this.ultraChartsEl.appendChild(chart('星期 vs 胜率 / 收益', '蓝柱=胜率，数字=盈亏(千元)', svgWeekday(u.weekday || [])));
+        clear(this.ultraRulesEl);
+        const rules = u.rules || [];
+        this.ultraRulesEl.appendChild(h('div', { class: 'jgd-ultra-rules-title' }, '可执行规则（每条附实际效果）'));
+        for (const r of rules) {
+            this.ultraRulesEl.appendChild(h('div', { class: 'jgd-ultra-rule ' + (r.tone || '') },
+                h('span', { class: 'a' }, '•'), h('b', {}, r.action), h('span', { class: 'e' }, r.effect)));
+        }
+        if (u.behavior) {
+            const b = u.behavior;
+            this.ultraRulesEl.appendChild(h('div', { class: 'jgd-ultra-behavior' },
+                `行为指标：盘中买入占比 ${b.intradayRatio.toFixed(1)}%（${b.intradayRounds}回合/${b.intradayPnl >= 0 ? '+' : ''}${b.intradayPnl.toFixed(0)}元） · 追高 ${b.chaseRounds}回合(${b.chasePnl >= 0 ? '+' : ''}${b.chasePnl.toFixed(0)}元) · 亏损摊平 ${b.avgDownRounds}回合(${b.avgDownPnl.toFixed(0)}元) · 撤单率 ${b.cancelRate.toFixed(1)}% · 日均成交 ${b.avgTradesPerDay}笔 / 最大 ${b.maxTradesPerDay}笔`));
+        }
     }
 
     _renderPatterns() {

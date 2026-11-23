@@ -191,7 +191,9 @@ def GET_STRATEGY_TPO_WINDOW(trading_date: str, depth: int = 3, market_index: int
       - depth=3（===T=== 符合 T-3→T-1）：窗口 [T-3=今日-2交易日, T-2=今日-1, T-1=今日]
       - depth=2（===T-1=== 符合 T-3→T-2）：窗口 [T-3=今日-1交易日, T-2=今日]
     各日条件沿用 TPO 形态（与 GENERATE_STRATEGY_TPO 一致）：
-      T-3 放量涨停（首板）；T-2 上涨放量未涨停；T-1 缩量、收盘涨跌幅<=max_ratio、收盘价>MA5。
+      T-3 放量涨停（首板）；T-2 上涨放量未涨停；T-1 缩量、收盘涨跌幅<=max_ratio、收盘价>MA5，
+      且（depth>=3 时）T-1 收盘 >= 预测MA5=(2*C_t1+C_t2+C_t3+C_t4)/5，与 GENERATE_STRATEGY_TPO 的
+      ma5_predict 条件一致（depth=2 的 ===T-1=== 不判断预测MA5）。
     市值用 market_index（默认 2=T-2 日）收盘计算，落在 [market_min, market_max] 区间。
     返回 [[code, name, market_value_str], ...]（按市值倒序）。
     """
@@ -218,6 +220,14 @@ def GET_STRATEGY_TPO_WINDOW(trading_date: str, depth: int = 3, market_index: int
             if rec_t1 is None:
                 continue
             if rec_t1.ratio > max_ratio or rec_t1.is_volume_down != 1 or rec_t1.close <= rec_t1.ma5:
+                continue
+            # 预测 MA5 条件（与 GENERATE_STRATEGY_TPO 的 ma5_predict 一致）：
+            # T-1 收盘 >= (2*T-1 + T-2 + T-3 + T-4)/5；T-4 = GET_SZ200_1D_PREVIOUS(code, trading_date, depth)
+            rec_t4 = GET_SZ200_1D_PREVIOUS(code, trading_date, depth)  # depth=3 → T-4
+            if rec_t4 is None:
+                continue
+            pred_ma5 = (rec_t1.close * 2.0 + rec_t2.close + rec_t3.close + rec_t4.close) / 5.0
+            if rec_t1.close < pred_ma5:
                 continue
         # 市值区间（默认用 T-2 日收盘）
         info = GET_STOCK_INFO(code)

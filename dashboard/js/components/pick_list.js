@@ -3,7 +3,7 @@
  * 事件：onSelect(row) 点击行；onAdd(row) 点击 +；onCollapse() 收起右栏。
  * v1.2：TPO T/T-1 不再用独立卡片，而是与日期分组同构渲染（同一套列/表头/行高/颜色/排序）。
  */
-import { h, clear, fmt, pct, n, fmtDate, fmtYm, isLimitUp, toast } from '../util.js?v=20261106bd';
+import { h, clear, fmt, pct, n, fmtDate, fmtYm, isLimitUp, toast, modalConfirm } from '../util.js?v=20261106bg';
 
 const TPO_KEY = 'marco.picks.tpoOpenV2';
 const SORTABLE = (col) => !!col.sortable;
@@ -137,6 +137,37 @@ export class PickList {
     }
   }
 
+  async addAllToThsTest(btn) {
+    if (btn && btn.disabled) return;
+    const strategy = this.strategy;
+    const old = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '统计中…'; }
+    try {
+      const prevRes = await fetch(`/api/ths/test-block-all?strategy=${encodeURIComponent(strategy)}`, { cache: 'no-store' });
+      const prev = await prevRes.json().catch(() => ({}));
+      if (!prevRes.ok || !prev.ok) throw new Error(prev.error || `HTTP ${prevRes.status}`);
+      const count = Number(prev.count || 0);
+      if (!count) throw new Error('当前策略没有可写入的实际买入股票');
+      if (btn) btn.disabled = false;
+      const ok = await modalConfirm(
+        `当前策略 ${strategy} 共收集到 ${count} 只历史实际买入股票（按代码去重）。将写入同花顺 ===TEST=== 板块并重启同花顺，确定继续？`,
+        { title: '添加所有到同花顺', okText: '确认写入', danger: true });
+      if (!ok) return;
+      if (btn) { btn.disabled = true; btn.textContent = '写入中…'; }
+      const res = await fetch('/api/ths/test-block-all', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategy }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      toast(`已写入同花顺 TEST：${data.count} 只（${strategy}）${data.restarted ? '，已重启同花顺' : '，重启失败：' + (data.restartDetail || '未知')}`, data.restarted ? '' : 'warn', 7000);
+    } catch (e) {
+      toast('添加所有到同花顺失败：' + ((e && e.message) || e), 'error', 7000);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = old; }
+    }
+  }
+
   _renderToolbar() {
     clear(this.toolbarEl);
     const sources = this._sourceOptions();
@@ -165,11 +196,15 @@ export class PickList {
       class: 'btn btn-xs ghost', title: '把当前月份全部股票写入同花顺 ===TEST=== 板块（按代码去重）',
       onclick: () => this.addToThsTest(thsBtn),
     }, '添加到同花顺');
+    const thsAllBtn = h('button', {
+      class: 'btn btn-xs ghost', title: '把当前策略全部历史文件第一行（实际买入）按代码去重写入同花顺 ===TEST=== 板块',
+      onclick: () => this.addAllToThsTest(thsAllBtn),
+    }, '添加所有到同花顺');
     const row = h('div', { class: 'pick-toolbar-row' },
       h('span', { class: 'pt-label' }, '策略'), strategySel,
       h('span', { class: 'pt-label' }, '月份'), monthSel,
       h('button', { class: 'btn btn-xs ghost', title: '重新拉取选股数据', onclick: () => this.load(true) }, '刷新'),
-      thsBtn);
+      thsBtn, thsAllBtn);
     if (this.onCollapse) {
       row.appendChild(h('button', { class: 'btn btn-xs ghost pt-collapse', title: '收起选股列表（Ctrl+\\）', onclick: () => this.onCollapse() }, '⟩'));
     }
