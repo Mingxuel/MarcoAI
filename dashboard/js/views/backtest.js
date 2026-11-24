@@ -1,8 +1,8 @@
 /* 策略回测页：策略/买入/卖出三选择 + 8 指标卡 + 资金 K 线 + 月/季/年 + 收益分布 */
-import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106bg';
-import { API } from '../api.js?v=20261106bg';
-import { CapitalChart } from '../chart_adapter.js?v=20261106bg';
-import { ChartDrawings } from '../chart_drawings.js?v=20261106bg';
+import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106bh';
+import { API } from '../api.js?v=20261106bh';
+import { CapitalChart } from '../chart_adapter.js?v=20261106bh';
+import { ChartDrawings } from '../chart_drawings.js?v=20261106bh';
 
 const PICK_MODES = [
   { id: 'first', label: 'first · 当日候选第一只（单票）' },
@@ -22,7 +22,7 @@ async function fetchBplus(strategy, pickMode, sellMode = 'bplus') {
   const timer = setTimeout(() => ctrl.abort(), 120000);
   try {
     const apiMode = sellMode === '5m' ? 'legacy5m' : (sellMode === 'day' ? 'day' : 'bplus');
-    const url = `/api/backtest/bplus?strategy=${encodeURIComponent(strategy)}&months=12&pick_mode=${encodeURIComponent(pickMode)}&sell_mode=${apiMode}`;
+    const url = `/api/backtest/bplus?strategy=${encodeURIComponent(strategy)}&months=12&pick_mode=${encodeURIComponent(pickMode)}&sell_mode=${apiMode}&_ts=${Date.now()}`;
     const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
     const data = await res.json();
     if (!res.ok || data.ok === false) throw new Error((data && (data.error || data.message)) || `HTTP ${res.status}`);
@@ -55,7 +55,7 @@ const INDEX_HIDDEN_KEY = 'marco.backtest.indexHidden';
 
 async function fetchIndexSeries(codes, start, end) {
   if (!codes.length) return { indices: [], errors: [] };
-  const url = `/api/index-series?codes=${encodeURIComponent(codes.join(','))}&start=${encodeURIComponent(start || '')}&end=${encodeURIComponent(end || '')}`;
+  const url = `/api/index-series?codes=${encodeURIComponent(codes.join(','))}&start=${encodeURIComponent(start || '')}&end=${encodeURIComponent(end || '')}&_ts=${Date.now()}`;
   try {
     const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

@@ -1670,7 +1670,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         try:
@@ -2042,7 +2044,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if rel.split("/")[0] == "vendor":
             self.send_header("Cache-Control", "public, max-age=86400")
         else:
-            self.send_header("Cache-Control", "no-cache")
+            # 页面入口/JS/CSS 一律不缓存，避免版本更新后浏览器继续用旧模块
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
         self.end_headers()
         try:
             self.wfile.write(body)

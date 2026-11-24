@@ -26,7 +26,7 @@ MIN_COMMISSION = 5.0
 STAMP_RATE = 5e-4
 DEFAULT_STOP = -0.05
 CACHE_TTL = 3600.0
-ENGINE_VERSION = 10  # 4: 增加回测区间内交易日序列 tradingDates（个股 lc5 前收买入 / 旧卖法涨停优先 / env MA60 不含 T-1）
+ENGINE_VERSION = 14  # 14: 数据完整性纳入回测 + 返回 todayIncluded/latestTradeDate（task-88/89）
 VDIR = os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc")
 
 
@@ -360,45 +360,46 @@ def _bar_at(bars, hm):
 
 
 def _bplus_sell(bars, buy, env_good, width10, code="", width_threshold=4, env_mode="s6", score=None):
-    """B+ 卖法（全部用原始价）：涨停价优先 → -5% 止损 → 好环境/宽度≥4 持有到14:55 → 否则 10:00 卖。"""
+    """B+ 卖法（全部用原始价）：持有窗口内 涨停价优先 → -5% 止损 → 窗口结束按计划卖出。
+
+    **修复（task-86）**：涨停/止损只在「计划卖出时间之前」扫描，卖出之后不再检查：
+      - score>=2 / 环境不可用（回退）→ 扫描窗口 9:35–14:55，未触发则 14:55 卖；
+      - score==1 → 10:00 判宽度：宽度≥2 窗口 9:35–14:55（未触发 14:55 卖），
+        宽度<2 窗口 9:35–10:00（未触发 10:00 卖），10:00 卖出后不再检查；
+      - score==0 → 窗口 9:35–10:00，未触发则 10:00 卖，之后不再检查。
+    """
     if not buy or buy <= 0 or not bars:
         return None, "no-bars"
+    if env_mode == "s6":
+        if score is None or score >= 2:
+            hold = True
+        elif score == 0:
+            hold = False
+        else:
+            hold = (width10 is not None and width10 >= 2)
+    else:
+        hold = bool(env_good) or (width10 is not None and width10 >= width_threshold)
+    horizon = 14 * 60 + 55 if hold else 10 * 60
     limit = _limit_price(buy, _limit_ratio(code))
     stop_price = buy * 0.95
-    sell = None
-    reason = None
     for minute, _o, hi, _lo, cl in bars:
-        if minute > 14 * 60 + 55:
+        if minute < 9 * 60 + 35:
+            continue
+        if minute > horizon:
             break
         if hi >= limit:
-            sell, reason = limit, "涨停价卖"
-            break
+            return limit, "涨停价卖"
         if cl <= stop_price:
-            sell, reason = cl, "止损卖"
-            break
-    if sell is None:
-        if env_mode == "s6":
-            if score is None:
-                hold = True
-            elif score >= 2:
-                hold = True
-            elif score == 0:
-                hold = False
-            else:
-                hold = (width10 is not None and width10 >= 2)
-        else:
-            hold = bool(env_good) or (width10 is not None and width10 >= width_threshold)
-        if hold:
-            b = _bar_at(bars, 14 * 60 + 55)
-            if b is None:
-                b = next((x for x in reversed(bars) if x[0] <= 14 * 60 + 55), bars[-1])
-            sell, reason = b[4], "S6持有到14:55" if env_mode == "s6" else "持有到14:55"
-        else:
-            b = _bar_at(bars, 10 * 60)
-            if b is None:
-                b = next((x for x in bars if x[0] >= 10 * 60), bars[-1])
-            sell, reason = b[4], "S6-10:00卖出" if env_mode == "s6" else "10:00卖出"
-    return sell, reason
+            return cl, "止损卖"
+    if hold:
+        b = _bar_at(bars, 14 * 60 + 55)
+        if b is None:
+            b = next((x for x in reversed(bars) if x[0] <= 14 * 60 + 55), bars[-1])
+        return b[4], "S6持有到14:55" if env_mode == "s6" else "持有到14:55"
+    b = _bar_at(bars, 10 * 60)
+    if b is None:
+        b = next((x for x in bars if x[0] >= 10 * 60), bars[-1])
+    return b[4], "S6-10:00卖出" if env_mode == "s6" else "10:00卖出"
 
 
 def _bplus_half_sell(bars, buy, env_good, width10, code="", width_threshold=4, env_mode="s6", score=None):
@@ -606,12 +607,19 @@ def _input_sig(root, strategy):
                 sig = max(sig, os.path.getmtime(p))
     except OSError:
         pass
-    idx = os.path.join(root, "AIData", "INDEX_5M")
+    for sub in ("INDEX_5M", "1D", "INDEX"):
+        d = os.path.join(root, "AIData", sub)
+        try:
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    sig = max(sig, os.path.getmtime(p))
+        except OSError:
+            pass
+    td = os.path.join(root, "AIData", "TRADING_DATES")
     try:
-        for name in os.listdir(idx):
-            p = os.path.join(idx, name)
-            if os.path.isfile(p):
-                sig = max(sig, os.path.getmtime(p))
+        if os.path.isfile(td):
+            sig = max(sig, os.path.getmtime(td))
     except OSError:
         pass
     return round(sig, 3)
@@ -791,9 +799,34 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         return {"ok": False, "strategy": strategy, "sell_mode": "bplus", "pick_mode": pick_mode,
                 "error": f"STRATEGY/{strategy} 无数据", "metrics": {}, "capitalKline": [],
                 "monthRet": [], "quarterRet": [], "yearRet": [], "dist": {}, "fallbackDays": 0}
-    # 当天的 TPO 文件是给下一交易日的前瞻名单，尚不是已完成的 T-0 交易，回测剔除当天
-    _today_ymd = _dt.datetime.now().strftime("%Y%m%d")
-    all_dates = [d for d in sorted(daily) if d < _today_ymd]
+    # 数据完整性判断（task-89）：不再无条件剔除最新日；仅当「1D 有收盘 且 当日 5m 根数完整(>=48)」
+    # 才纳入回测；不完整的日期剔除并在结果中注明（incompleteDates）。
+    def _date_complete(d):
+        rows = daily.get(d) or []
+        if not rows:
+            return False
+        code = rows[0][0]
+        close_ok = False
+        try:
+            for line in _read_text(os.path.join(root, "AIData", "1D", code)).splitlines():
+                parts = line.strip().split("|")
+                if not parts:
+                    continue
+                if parts[0] == d:
+                    try:
+                        close_ok = float(parts[4]) > 0
+                    except (IndexError, ValueError):
+                        close_ok = False
+                    break
+        except OSError:
+            close_ok = False
+        if not close_ok:
+            return False
+        bars = (_lc5_days(code) or {}).get(d) or []
+        return len(bars) >= 48
+
+    all_dates = [d for d in sorted(daily) if _date_complete(d)]
+    incomplete_dates = [d for d in sorted(daily) if d not in set(all_dates)]
     if not all_dates:
         all_dates = sorted(daily)
     latest = _dt.datetime.strptime(all_dates[-1], "%Y%m%d")
@@ -969,6 +1002,30 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
                  "low": round(last_cap, 2), "close": round(last_cap, 2)}
         capital_candles.append({"time": d[:4] + "-" + d[4:6] + "-" + d[6:8], **c})
         last_cap = c["close"]
+    # 资金折线/蜡烛/情绪/指数共用同一 trading_dates；原 kline 只含交易日期，
+    # 这里用 capital_candles 补齐空仓/无成交日（平盘），确保终点=最新市场交易日。
+    kline_by_time = {}
+    for bar in kline:
+        if bar and bar.get("time"):
+            kline_by_time[str(bar["time"])] = bar
+    full_kline = []
+    prev_close = INIT_CAPITAL
+    for c in capital_candles:
+        t = str(c["time"])
+        bar = kline_by_time.get(t)
+        if bar:
+            bar = dict(bar)
+            bar.setdefault("pre_close", round(prev_close, 2))
+            bar["pre_close"] = bar.get("pre_close") or round(prev_close, 2)
+            full_kline.append(bar)
+            prev_close = float(bar.get("close") or prev_close)
+        else:
+            full_kline.append({
+                "time": t, "open": c["open"], "high": c["high"], "low": c["low"],
+                "close": c["close"], "volume": 0, "pre_close": round(prev_close, 2),
+            })
+            prev_close = float(c["close"] or prev_close)
+    kline = full_kline
     sentiment = _sentiment_series(trading_dates, capital_candles)
     payload = {
         "ok": True,
@@ -985,6 +1042,10 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         "envDetails": (idx["env_details"].get(dates[-1]) if dates else []),
         "months": months,
         "metrics": metrics,
+        "incompleteDates": incomplete_dates,
+        "latestTradeDate": all_dates[-1] if all_dates else None,
+        "todayIncluded": bool(all_dates and all_dates[-1] == max(
+            [d for d in all_trade_days if d <= _dt.date.today().strftime("%Y%m%d")] or [all_dates[-1]])),
         "monthRet": [{"k": k, "ret": round((v - 1) * 100, 1)} for k, v in sorted(month.items())],
         "quarterRet": [{"k": k, "ret": round((v - 1) * 100, 1)} for k, v in sorted(quarter.items())],
         "yearRet": [{"k": k, "ret": round((v - 1) * 100, 1)} for k, v in sorted(year.items())],
@@ -1000,7 +1061,9 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         "reasons": reasons,
         "tradingDates": [d[:4] + "-" + d[4:6] + "-" + d[6:8] for d in trading_dates],
         "dateFrom": dates[0][:4] + "-" + dates[0][4:6] + "-" + dates[0][6:8] if dates else None,
-        "dateTo": dates[-1][:4] + "-" + dates[-1][4:6] + "-" + dates[-1][6:8] if dates else None,
+        "dateTo": ((trading_dates[-1] if trading_dates else dates[-1])[:4] + "-" +
+                   (trading_dates[-1] if trading_dates else dates[-1])[4:6] + "-" +
+                   (trading_dates[-1] if trading_dates else dates[-1])[6:8]) if (trading_dates or dates) else None,
         "badge": {"bplus": "B+ 卖法 · 2026 年起生效（此前回退现状）",
                   "legacy5m": "原始价 5m 卖法（毛收益）",
                   "day": "原始价日线卖法（毛收益）"}.get(sell_mode, "原始价回测"),
