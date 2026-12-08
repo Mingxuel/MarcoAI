@@ -1128,6 +1128,38 @@ def get_jgd(refresh=False):
     by_stock = sorted(stock.values(), key=lambda x: x["pnl"], reverse=True)
     for g in by_stock:
         g["pnl"] = round(g["pnl"], 2)
+    # 每周盈亏（按卖出日 ISO 周）
+    weeks = {}
+    for r in rounds:
+        try:
+            d = _dt.datetime.strptime(r["sellDate"], "%Y%m%d").date()
+            iso = d.isocalendar()
+            key = f"{iso[0]}-W{iso[1]:02d}"
+        except (TypeError, ValueError):
+            continue
+        g = weeks.setdefault(key, {"week": key, "label": key, "pnl": 0.0, "rounds": 0, "wins": 0})
+        g["pnl"] += r["pnl"]; g["rounds"] += 1
+        if r["pnl"] > 0:
+            g["wins"] += 1
+    weekly = []
+    for k in sorted(weeks):
+        g = weeks[k]
+        weekly.append({"week": k, "label": k, "pnl": round(g["pnl"], 2),
+                       "rounds": g["rounds"],
+                       "winRate": round(g["wins"] / g["rounds"] * 100, 2) if g["rounds"] else 0.0})
+    # 单笔盈亏分布（金额）
+    pnl_edges = [(-1e9, -5000, "≤-5k"), (-5000, -3000, "-5k~-3k"), (-3000, -1000, "-3k~-1k"),
+                 (-1000, 0, "-1k~0"), (0, 1000, "0~1k"), (1000, 3000, "1k~3k"),
+                 (3000, 5000, "3k~5k"), (5000, 1e9, ">5k")]
+    pnl_hist = []
+    for lo, hi, label in pnl_edges:
+        n = sum(1 for r in rounds if (lo == -1e9 and r["pnl"] <= hi) or (lo != -1e9 and lo < r["pnl"] <= hi))
+        pnl_hist.append({"label": label, "count": n})
+    # 单票重复交易（≥3 回合，按累计盈亏升序）
+    repeat_stocks = [g for g in by_stock if g["count"] >= 3]
+    repeat_stocks = sorted(repeat_stocks, key=lambda x: x["pnl"])
+    top_stocks = by_stock[:8]
+    bottom_stocks = list(reversed(by_stock[-8:])) if by_stock else []
     top_wins = sorted(rounds, key=lambda x: x["pnl"], reverse=True)[:10]
     top_losses = sorted(rounds, key=lambda x: x["pnl"])[:10]
     win_rate = len(wins) / len(rounds) * 100 if rounds else 0.0
@@ -1506,6 +1538,7 @@ def get_jgd(refresh=False):
     payload = {
         "ok": True, "available": True, "generatedAt": int(time.time()), "mtime": mtime,
         "file": path, "source": "AIData/JGD/交割单.xlsx",
+        "xlsxMtime": mtime, "generatedAt": int(time.time()),
         "summary": {
             "tradeCount": len(actual), "buyCount": sum(1 for t in actual if t["side"] == "买"),
             "sellCount": sum(1 for t in actual if t["side"] == "卖"),
@@ -1520,7 +1553,9 @@ def get_jgd(refresh=False):
             "totalOrders": total_orders, "cancelRatio": round(cancel_ratio, 2),
             "gross": True,
         },
-        "monthly": monthly, "curve": curve, "histogram": histogram,
+        "monthly": monthly, "weekly": weekly, "curve": curve, "histogram": histogram,
+        "pnlHistogram": pnl_hist, "topStocks": top_stocks, "bottomStocks": bottom_stocks,
+        "repeatStocks": repeat_stocks,
         "rounds": rounds, "trades": actual,
         "topWins": top_wins, "topLosses": top_losses, "byStock": by_stock[:15],
         "report": report, "suggestions": pattern_suggestions[:5],

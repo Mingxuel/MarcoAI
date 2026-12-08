@@ -26,7 +26,7 @@ MIN_COMMISSION = 5.0
 STAMP_RATE = 5e-4
 DEFAULT_STOP = -0.05
 CACHE_TTL = 3600.0
-ENGINE_VERSION = 14  # 14: 数据完整性纳入回测 + 返回 todayIncluded/latestTradeDate（task-88/89）
+ENGINE_VERSION = 16  # 16: 指数日线优先 AIData/INDEX（30列），缺失回退 vipdoc/INDEX_5M（task-94）
 VDIR = os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc")
 
 
@@ -230,6 +230,58 @@ def _day_sell(buy, ohlc, code):
 _INDEX_DATA_CACHE = {}
 
 
+_INDEX_DAILY_CACHE = {}
+
+
+def _index_daily_bars(root, code):
+    """指数日线：优先 AIData/INDEX/<code>（管道 30 列，date/open/high/low/close），缺失回退 lday/INDEX_5M。"""
+    code = str(code or "").upper()
+    key = (str(root), code)
+    if key in _INDEX_DAILY_CACHE:
+        return _INDEX_DAILY_CACHE[key]
+    out = {}
+    p = os.path.join(root, "AIData", "INDEX", code)
+    try:
+        for line in _read_text(p).splitlines():
+            parts = line.strip().split("|")
+            if len(parts) < 5:
+                continue
+            d = parts[0].strip()[:10].replace("-", "")
+            if len(d) != 8 or not d.isdigit():
+                continue
+            try:
+                o, h, l, c = (_f(parts[1]), _f(parts[2]), _f(parts[3]), _f(parts[4]))
+            except (TypeError, ValueError):
+                continue
+            if c:
+                out[d] = (o, h, l, c)
+    except OSError:
+        pass
+    # 同日优先 AIData；lday 补齐缺失日期
+    for d, v in _lday_bars(code).items():
+        if v and v[3] and d not in out:
+            out[d] = v
+    # INDEX_5M 日聚合收盘补齐缺失日期（例如中证银行 AIData/INDEX 暂无文件）
+    p5 = os.path.join(root, "AIData", "INDEX_5M", code)
+    try:
+        agg = {}
+        for line in _read_text(p5).splitlines():
+            parts = line.strip().split("|")
+            if len(parts) < 5 or len(parts[0]) < 10:
+                continue
+            d = parts[0][:10].replace("-", "")
+            c = _f(parts[4])
+            if c:
+                agg[d] = c
+        for d, c in agg.items():
+            if d not in out:
+                out[d] = (c, c, c, c)
+    except OSError:
+        pass
+    _INDEX_DAILY_CACHE[key] = out
+    return out
+
+
 def _load_index_data(root, env_mode="s6", width_mode="s6"):
     """环境评分/宽度（日线 MA60）。
 
@@ -245,7 +297,7 @@ def _load_index_data(root, env_mode="s6", width_mode="s6"):
     all_codes = list(dict.fromkeys([c for c, _n in three] + GROWTH_INDEXES))
     daily = {}
     for code in all_codes:
-        per = {d: v[3] for d, v in _lday_bars(code).items() if v and v[3]}
+        per = {d: v[3] for d, v in _index_daily_bars(root, code).items() if v and v[3]}
         if not per:
             p = os.path.join(data_dir, code)
             try:
@@ -301,8 +353,8 @@ def _load_index_data(root, env_mode="s6", width_mode="s6"):
                 close = per[t1]
                 above = close > ma60
                 flags[code] = above
-                details.append({"code": code, "name": name, "close": round(close, 2),
-                                "ma60": round(ma60, 2), "above": bool(above)})
+                details.append({"code": code, "name": name, "date": ds, "dataDate": t1,
+                                "close": round(close, 2), "ma60": round(ma60, 2), "above": bool(above)})
             if valid:
                 above_cnt = sum(1 for x in details if x["above"])
                 if env_mode == "s6":
@@ -713,27 +765,28 @@ def _equity_candle(prev, close, paths):
     return {"open": round(prev, 2), "high": round(high, 2), "low": round(low, 2), "close": round(close, 2)}
 
 
-def _sentiment_series(trading_dates, capital_candles=None):
-    """三指数情绪：(MA5-MA60)/MA60；银行反向；三者平均。T-1 数据，缺失=null。"""
+def _sentiment_series(trading_dates, capital_candles=None, root=None):
+    """三指数情绪：(MA5-MA60)/MA60；银行反向；三者平均。日期 d 用截至 d 当日收盘的日线，缺失=null。"""
     codes = [("000300.SH", 1), ("399006.SZ", 1), ("399986.SZ", -1)]
     daily = {}
     for code, _sign in codes:
-        per = {d: v[3] for d, v in _lday_bars(code).items() if v and v[3]}
+        per = {d: v[3] for d, v in _index_daily_bars(root or ROOT, code).items() if v and v[3]}
         daily[code] = per
     anchor = daily.get("000300.SH") or {}
     all_days = sorted(anchor)
     out = []
     for t in trading_dates:
-        prior = [d for d in all_days if d < t]
+        # 同一天口径：截至 d 当日收盘（含 d）的 60 个日线收盘计算 MA5/MA60
+        prior = [d for d in all_days if d <= t]
         value = None
         comps = {}
-        if len(prior) >= 60:
+        if len(prior) >= 60 and prior[-1] == t:
             vals = []
             ok = True
             for code, sign in codes:
                 per = daily.get(code) or {}
                 series = [per[d] for d in prior[-60:] if d in per]
-                if len(series) < 60:
+                if len(series) < 60 or t not in per:
                     ok = False
                     break
                 ma5 = sum(series[-5:]) / 5.0
@@ -1026,7 +1079,7 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
             })
             prev_close = float(c["close"] or prev_close)
     kline = full_kline
-    sentiment = _sentiment_series(trading_dates, capital_candles)
+    sentiment = _sentiment_series(trading_dates, capital_candles, root)
     payload = {
         "ok": True,
         "strategy": strategy,
@@ -1038,8 +1091,8 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         "envRule": ("S6评分：沪深300上+1、创业板指上+1、中证银行≤MA60+1；score≥2持有，score=1看10:00宽度，score=0卖"
                     if env_mode == "s6" else
                     ("日线口径：沪深300上 且 创业板指上 且 中证银行下" if env_mode == "three" else "7 成长宽基 ≥4 在日线 MA60 上")),
-        "envScore": (idx["env_score"].get(dates[-1]) if dates else None),
-        "envDetails": (idx["env_details"].get(dates[-1]) if dates else []),
+        "envScore": (idx["env_score"].get(trading_dates[-1] if trading_dates else dates[-1]) if (trading_dates or dates) else None),
+        "envDetails": (idx["env_details"].get(trading_dates[-1] if trading_dates else dates[-1]) if (trading_dates or dates) else []),
         "months": months,
         "metrics": metrics,
         "incompleteDates": incomplete_dates,

@@ -63,6 +63,84 @@ THS_BLOCK_NAME = "blockstockV3.xml"
 PLACEHOLDER_T     = "===T==="     # TPO_M5 实盘候选池：最近交易日 - 1 的股
 PLACEHOLDER_TM1   = "===T-1==="   # TPO_M5 实盘候选池：最近交易日的股
 
+# 同花顺进程/启动器（写板块后重启使 TEST 立即生效；失败只提示不阻断）
+THS_PROCESSES = ["hexinlauncher.exe", "hexin.exe", "happ.exe", "hxdaemonprocess.exe"]
+THS_LAUNCHER = r"C:\同花顺远航版\bin\hexinlauncher.exe"
+
+
+def _ths_running() -> list[str]:
+    """当前仍在运行的同花顺进程名列表。"""
+    import subprocess
+    alive: list[str] = []
+    for name in THS_PROCESSES:
+        try:
+            r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+            out = (r.stdout or b"").decode("gbk", "ignore").lower()
+            if name.lower() in out:
+                alive.append(name)
+        except BaseException:  # noqa: BLE001
+            pass
+    return alive
+
+
+def _stop_ths(wait_s: float = 10.0) -> tuple[bool, str]:
+    """关闭同花顺全部进程并等待其退出（退出时 THS 会把内存板块刷回 XML，必须等写完再覆盖）。"""
+    import subprocess
+    import time as _time
+    logs: list[str] = []
+    killed = False
+    for name in THS_PROCESSES:
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/IM", name],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=15)
+            if r.returncode == 0:
+                logs.append(f"killed {name}")
+                killed = True
+        except BaseException as exc:  # noqa: BLE001
+            logs.append(f"{name}: {type(exc).__name__}")
+    deadline = _time.time() + wait_s
+    while _time.time() < deadline:
+        if not _ths_running():
+            break
+        _time.sleep(0.5)
+    return killed, ("；".join(logs) if logs else "未运行")
+
+
+def _start_ths() -> tuple[bool, str]:
+    """启动同花顺（此时 XML 已写入新内容，THS 启动会读取新板块）。"""
+    import subprocess
+    import time as _time
+    if not os.path.isfile(THS_LAUNCHER):
+        return False, f"启动器不存在: {THS_LAUNCHER}"
+    try:
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([THS_LAUNCHER], cwd=os.path.dirname(THS_LAUNCHER), close_fds=True, creationflags=flags)
+        _time.sleep(1.2)
+        return True, "started hexinlauncher.exe"
+    except BaseException as exc:  # noqa: BLE001
+        return False, f"启动失败: {type(exc).__name__}: {exc}"
+
+
+def _md5_of(path: str) -> str:
+    try:
+        import hashlib
+        return hashlib.md5(open(path, "rb").read()).hexdigest()
+    except OSError:
+        return "-"
+
+
+def _target_test_codes(path: str) -> list[str]:
+    """读取目标 XML 的 TEST Block 内代码（用于写后校验/修复）。"""
+    try:
+        text = _read_text(path)
+    except OSError:
+        return []
+    m = re.search(r'[ \t]*<Block\s+name="TEST"[^>]*>(.*?)</Block>', text, re.S)
+    return re.findall(r'code="(\d{6})"', m.group(1)) if m else []
+
 
 def _read_text(path):
     raw = open(path, "rb").read()
@@ -3612,6 +3690,69 @@ def _code_to_ths_security(code: str) -> str:
     return f'    <security market="{market}" code="{pure}" />'
 
 
+def _recent_strategy_picks(strategy_name: str, days: int = 6) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, int]]]:
+    """策略目录最近 N 个交易日（含最新数据日）的**全部候选票**（每个策略文件的所有行）。
+
+    返回 ([(code, name), ...] 按最近出现排序去重, 使用的日期列表[新→旧], [(日期, 该日行数), ...])；
+    空文件/无票日仍计入 N 个交易日（贡献 0 只）。
+    """
+    base = os.path.join(PATH_AIDATA_STRATEGY(), strategy_name)
+    if not os.path.isdir(base):
+        return [], [], []
+    try:
+        tds = TRADING_DATES()
+    except BaseException:  # noqa: BLE001
+        tds = []
+    latest = tds[-1] if tds else None
+    names = sorted((n for n in os.listdir(base) if len(n) == 8 and n.isdigit()), reverse=True)
+    if latest:
+        names = [n for n in names if n <= latest]
+    used = names[:days]
+    seen: set[str] = set()
+    picks: list[tuple[str, str]] = []
+    per_day: list[tuple[str, int]] = []
+    for name in used:
+        fp = os.path.join(base, name)
+        row_count = 0
+        try:
+            if os.path.isfile(fp) and os.path.getsize(fp) > 2:
+                lines = [x for x in _read_text(fp).splitlines() if x.strip()]
+                row_count = len(lines)
+            else:
+                lines = []
+        except OSError:
+            lines = []
+        per_day.append((name, row_count))
+        for line in lines:
+            parts = line.split("|")
+            code = parts[0].strip().upper()
+            name_ = parts[1].strip() if len(parts) > 1 else ""
+            if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code) or code in seen:
+                continue
+            seen.add(code)
+            picks.append((code, name_))
+    return picks, used, per_day
+
+
+def _ths_test_block(codes: list[str]) -> str:
+    """生成 TEST Block XML（保留原 id/属性风格，内容为 security 行）。"""
+    inner = "\n".join(_code_to_ths_security(c) for c in codes)
+    head = '  <Block name="TEST" id="35" IsLock="false" IsNameChanged="false" IsSecuritiesChanged="true">'
+    return head + "\n" + inner + "\n  </Block>" if inner else head + "\n  </Block>"
+
+
+def _apply_ths_test_block(raw: str, codes: list[str]) -> str:
+    """只替换/写入 TEST Block，删除 ===TEST=== 占位行；保留 T/T-1 等其它块原样。"""
+    block = _ths_test_block(codes)
+    pat = re.compile(r'[ \t]*<Block\s+name="TEST"[^>]*/>|[ \t]*<Block\s+name="TEST"[^>]*>.*?</Block>', re.S)
+    if pat.search(raw):
+        raw = pat.sub(block, raw, count=1)
+    else:
+        raw = re.sub(r"(</hevo\s*>)", block + r"\n\1", raw, count=1)
+    raw = re.sub(r"^[ \t]*===TEST===[ \t]*\r?\n?", "", raw, flags=re.M)
+    return raw
+
+
 def CMD_UPDATE_DATA() -> str:
     """【快捷命令】更新全部数据，返回各步骤详细日志：通达信日线、SZ100 股票池、加工日线、策略、候选池等"""
     import contextlib
@@ -3831,8 +3972,8 @@ _TPO_MARKET_PARAMS = {
 }
 
 
-def CMD_UPDATE_THS(strategy_name: str) -> str:
-    """【快捷命令】生成同花顺板块 XML 并拷贝到实盘机目录。
+def CMD_UPDATE_THS(strategy_name: str, target_dir: str | None = None, restart_ths: bool = True) -> str:
+    """【快捷命令】生成同花顺板块 XML 并拷贝到实盘机目录（含同步更新 ===TEST===）。
 
     板块口径（单一数据源为所选策略的【策略选股】 AIData/Strategy/{strategy}，与 UI 各 TAB 一致）：
 
@@ -3887,20 +4028,103 @@ def CMD_UPDATE_THS(strategy_name: str) -> str:
         else:
             raw = re.sub(r"\r?\n" + re.escape(ph), "", raw).replace(ph, "")
 
-    # 拷贝模板到目标目录覆盖同名文件
+    # ===TEST=== 同步更新：最近 6 个交易日（含最新数据日）的策略实际买入票（rows[0]，按最近买入去重）
+    test_picks, test_dates, test_per_day = _recent_strategy_picks(strategy_name, 6)
+    test_codes = [c for c, _n in test_picks]
+    raw = _apply_ths_test_block(raw, test_codes)
+    test_range = f"{test_dates[-1]}~{test_dates[0]}" if test_dates else "-"
+    test_first5 = "、".join(f"{c} {n}".strip() for c, n in test_picks[:5])
+    test_day_text = "，".join(f"{d}={n}" for d, n in test_per_day) if test_per_day else "-"
+
+    # 拷贝模板到目标目录覆盖同名文件（原子写：先写 .tmp 再 os.replace，失败回退直接写）
     # newline="" 保持模板原始换行（CRLF），避免文本模式把 \n 再转成 \r\n 导致 \r\r\n
-    if not os.path.isdir(THS_TARGET_DIR):
-        return f"同花顺目标目录不存在: {THS_TARGET_DIR}"
-    target_file = os.path.join(THS_TARGET_DIR, THS_BLOCK_NAME)
-    with open(target_file, "w", encoding="utf-8", newline="") as f:
-        f.write(raw)
+    out_dir = target_dir or THS_TARGET_DIR
+    if not os.path.isdir(out_dir):
+        return f"同花顺目标目录不存在: {out_dir}"
+    target_file = os.path.join(out_dir, THS_BLOCK_NAME)
+    import time as _time
+    before_md5, before_size = _md5_of(target_file), (os.path.getsize(target_file) if os.path.isfile(target_file) else -1)
+    print(f"CMD_UPDATE_THS: strategy={strategy_name}, TEST 计算 {len(test_codes)} 只, target={target_file}")
+
+    def _write_atomic() -> None:
+        tmp_file = target_file + ".tmp"
+        try:
+            with open(tmp_file, "w", encoding="utf-8", newline="") as f:
+                f.write(raw)
+            os.replace(tmp_file, target_file)
+        except OSError as exc:
+            try:
+                if os.path.isfile(tmp_file):
+                    os.remove(tmp_file)
+            except OSError:
+                pass
+            with open(target_file, "w", encoding="utf-8", newline="") as f:
+                f.write(raw)
+            print(f"CMD_UPDATE_THS: 原子写失败已回退直接写（{exc}）")
+
+    # 关键：THS 退出时会把内存板块刷回 XML；必须先停 THS（等退出）再写 XML，最后启动 THS 读取新文件
+    stop_detail = start_detail = ""
+    if restart_ths:
+        _stopped, stop_detail = _stop_ths()
+        _time.sleep(1.0)  # 等 THS 退出刷盘完成
+    try:
+        _write_atomic()
+    except OSError as exc:
+        return f"同花顺板块写入失败: {target_file}: {exc}"
+    write_md5, write_size = _md5_of(target_file), (os.path.getsize(target_file) if os.path.isfile(target_file) else -1)
+    if restart_ths:
+        _started, start_detail = _start_ths()
+        _time.sleep(1.2)
+
+    # 写后校验 TEST 内容（THS 启动/退出可能延迟把内存板块刷回 XML）：多次检查，发现覆盖立即重写
+    expected_test = [c.split(".")[0] for c in test_codes]
+    test_ok, rewritten = False, False
+    check_log: list[str] = []
+    delays = [0.0, 1.0, 2.0, 4.0, 8.0, 15.0, 25.0] if restart_ths else [0.0, 0.5, 1.0]
+    for idx, delay in enumerate(delays):
+        if delay > 0:
+            _time.sleep(delay)
+        got = _target_test_codes(target_file)
+        check_log.append(f"{idx}:{len(got)}")
+        if got == expected_test:
+            test_ok = True
+            continue
+        test_ok = False
+        try:
+            _write_atomic()
+            rewritten = True
+            _time.sleep(0.8)
+            got = _target_test_codes(target_file)
+            check_log.append(f"{idx}r:{len(got)}")
+            test_ok = got == expected_test
+        except OSError:
+            test_ok = False
+    _time.sleep(1.0)
+    final_md5, final_size = _md5_of(target_file), (os.path.getsize(target_file) if os.path.isfile(target_file) else -1)
+    final_test = _target_test_codes(target_file)
+    test_ok = final_test == expected_test
+    check_text = "，".join(check_log)
+    print(f"CMD_UPDATE_THS: 写入前 MD5={before_md5} size={before_size} → 写入后 MD5={write_md5} size={write_size}")
+    print(f"CMD_UPDATE_THS: 同花顺停止[{stop_detail}]；启动[{start_detail}]")
+    print(f"CMD_UPDATE_THS: 写后校验 TEST {len(final_test)}/{len(test_codes)} 只 "
+          f"{'一致' if test_ok else ('不一致→已重写' if rewritten else '不一致')}"
+          f"（检查序列 {check_text}），最终 MD5={final_md5} size={final_size}")
 
     detail = (
         f"T(符合T-3→T-1 窗口[{t3_t},{t2_t},{today}] 今日={today}) 共 {len(t_codes)} 只, "
-        f"T-1(符合T-3→T-2 窗口[{t2_t},{today}] 今日={today}) 共 {len(tm1_codes)} 只"
+        f"T-1(符合T-3→T-2 窗口[{t2_t},{today}] 今日={today}) 共 {len(tm1_codes)} 只, "
+        f"TEST: 最近6个交易日（{test_range}）共 {len(test_codes)} 只（全部候选去重）"
     )
     print(f"CMD_UPDATE_THS: 已写入 {target_file}\n{detail}")
-    return f"同花顺板块已更新:\n{detail}\n已覆盖: {target_file}"
+    print(f"TEST 每日行数: {test_day_text}")
+    if test_first5:
+        print(f"TEST 前5只: {test_first5}")
+    return (f"同花顺板块已更新:\n{detail}\n"
+            f"写入 MD5: {before_md5} → {write_md5}，最终 {final_md5}（size {final_size}）\n"
+            f"写后校验 TEST: {len(final_test)}/{len(test_codes)} 只 "
+            f"{'一致' if test_ok else '不一致（已重写）' if rewritten else '不一致'}\n"
+            f"TEST 每日行数: {test_day_text}\nTEST 前5只: {test_first5}\n"
+            f"同花顺: 停止[{stop_detail}] 启动[{start_detail}]\n已覆盖: {target_file}")
 
 
 def _limit_pct(code: str) -> int:

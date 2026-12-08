@@ -200,23 +200,19 @@ def _tq_pricevol(codes, deadline):
 
 
 def _load_env():
+    """S6 三指数环境：与 tools/next_day_strategy.py::compute_env 同一口径/数据源
+    （优先 AIData/INDEX，缺失回退 vipdoc lday / INDEX_5M），保证 12-07 最新日环境正确。"""
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import bplus_engine as be
-        idx = be._load_index_data(ROOT, "s6", "s6")
-        days = idx["dates"]
-        if not days:
-            return {"t1": None, "above": None, "total": 3, "date": None,
-                    "mode": "three", "details": []}
-        d = days[-1]
-        score = idx["env_score"].get(d)
-        details = idx["env_details"].get(d) or []
-        sell_rule = "持有到14:55" if (score or 0) >= 2 else ("10:00看300+创指宽度" if score == 1 else ("10:00卖出" if score == 0 else "回退满仓·持有到14:55"))
-        return {"t1": ("好" if (score or 0) >= 2 else "差") if score is not None else None,
-                "score": score, "state": f"S{score}" if score is not None else "不可用",
-                "sellRule": sell_rule, "above": sum(1 for x in details if x.get("above")),
-                "total": 3, "date": d, "mode": "s6",
-                "rule": "S6：沪深300上+1、创业板指上+1、中证银行≤MA60+1", "details": details}
+        import next_day_strategy as nds
+        tds = nds.load_trading_dates()
+        day = tds[-1] if tds else _dt.date.today().strftime("%Y%m%d")
+        env = nds.compute_env(day)
+        details = env.get("details") or []
+        return {"t1": env.get("t1"), "score": env.get("score"), "state": env.get("state"),
+                "sellRule": env.get("sellRule"), "above": env.get("above"),
+                "total": env.get("total", 3), "date": env.get("date"), "mode": "s6",
+                "rule": env.get("rule"), "details": details}
     except BaseException as exc:  # noqa: BLE001
         _log(f"env 计算失败: {type(exc).__name__}: {exc}")
         return {"t1": None, "above": None, "total": 3, "date": None,
@@ -335,6 +331,10 @@ def generate(force=False):
 
 
 if __name__ == "__main__":
+    if "--dry-run" in sys.argv:
+        # 只做静态/环境检查（不连 tq、不写文件）：验证 env 数据源（优先 AIData/INDEX）
+        print(json.dumps({"ok": True, "dryRun": True, "env": _load_env()}, ensure_ascii=False))
+        sys.exit(0)
     force = "--force" in sys.argv or os.environ.get("PRECLOSE_FORCE") == "1"
     try:
         print(json.dumps(generate(force=force), ensure_ascii=False))

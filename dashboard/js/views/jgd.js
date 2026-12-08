@@ -1,7 +1,7 @@
 /* 交割单：左 K 线 + 右按股票分组；原月度图表/报告收在下方折叠 */
-import { h, clear, fmt } from '../util.js?v=20261106bh';
-import { API } from '../api.js?v=20261106bh';
-import { WorkspaceView } from './workspace.js?v=20261106bh';
+import { h, clear, fmt } from '../util.js?v=20261106bk';
+import { API } from '../api.js?v=20261106bk';
+import { WorkspaceView } from './workspace.js?v=20261106bk';
 
 const MONTH_ALL = '__all__';
 const money = (v) => `${Number(v) >= 0 ? '+' : ''}${fmt(Number(v || 0), 2)}`;
@@ -142,17 +142,66 @@ export class JgdView {
         this.ws = null;
         this._built = false;
         this._groups = [];
+        this.feeOn = false;
+        this.fee = { commWan: 2.5, stampQian: 0.5, transferWan: 0.1, minComm: 5 };
+        try { const f = JSON.parse(localStorage.getItem('marco.jgd.fees') || 'null'); if (f) this.fee = { ...this.fee, ...f, feeOn: !!f.feeOn }; this.feeOn = !!this.fee.feeOn; } catch (e) { /* ignore */ }
+        this._pollTimer = null;
+        this.lastMtime = null;
+        this.detailRows = [];
+        this.detailSort = { key: 'date', dir: -1 };
+        this.detailSearch = '';
+        this.detailSide = 'all';
     }
 
     mount() {
         if (!this._built) { this._built = true; this._build(); }
+        this._startPolling();
         this.load();
+    }
+
+    _startPolling() {
+        if (this._pollStarted) return;
+        this._pollStarted = true;
+        this._pollTimer = setInterval(() => this._checkXlsxUpdate(), 30000);
+        window.addEventListener('focus', () => this._checkXlsxUpdate());
+    }
+
+    async _checkXlsxUpdate() {
+        if (!this.data || !this.root || this.root.hidden || document.visibilityState === 'hidden') return;
+        try {
+            const d = await API.jgd(false);
+            if (!d || !d.ok) return;
+            const m = Number(d.xlsxMtime ?? d.mtime);
+            if (this.lastMtime && Number.isFinite(m) && m !== this.lastMtime) this.load(true);
+            else this._updateHeaderTime(m);
+        } catch (e) { /* ignore */ }
+    }
+
+    _updateHeaderTime(m) {
+        if (!this.updateEl) return;
+        const ts = Number(m);
+        const txt = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '—';
+        this.updateEl.textContent = `对账单更新：${txt} · 30s自动检查`;
     }
 
     _build() {
         clear(this.root);
         this.monthSel = h('select', { class: 'sel', onchange: () => { this.month = this.monthSel.value; this._renderGroups(); } });
         this.refreshBtn = h('button', { class: 'btn btn-xs ghost', onclick: () => this.load(true) }, '刷新');
+        this.updateEl = h('span', { class: 'jgd-update' }, '对账单：—');
+        this.feeOnCb = h('input', { type: 'checkbox', checked: this.feeOn, onchange: () => { this.feeOn = this.feeOnCb.checked; this._saveFee(); this._renderMetrics(); this._renderDetail(); } });
+        this.feeInputs = {};
+        const feeInput = (key, label, step, title) => {
+            const inp = h('input', { type: 'number', class: 'jgd-fee-input', value: this.fee[key], step, title, onchange: () => { this.fee[key] = Number(inp.value) || 0; this._saveFee(); this._renderMetrics(); this._renderDetail(); } });
+            this.feeInputs[key] = inp;
+            return h('label', { class: 'jgd-fee-label' }, label, inp);
+        };
+        this.feeBar = h('div', { class: 'jgd-fee-bar' },
+            h('label', { class: 'jgd-fee-toggle' }, this.feeOnCb, '费后估算'),
+            feeInput('commWan', '佣金万', 0.1, '佣金（万分之）'),
+            feeInput('stampQian', '印花税‰', 0.1, '卖出印花税（千分之）'),
+            feeInput('transferWan', '过户万', 0.01, '过户费（万分之）'),
+            feeInput('minComm', '最低佣金', 1, '单边最低佣金（元）'));
         this.metricsEl = h('div', { class: 'jgd-metrics' });
         this.noteEl = h('div', { class: 'jgd-note' });
         this.klineHost = h('div', { class: 'jgd-kline-host' });
@@ -176,7 +225,35 @@ export class JgdView {
         this.ultraEl = h('div', { class: 'panel-block jgd-ultra-panel' },
             h('div', { class: 'panel-head' }, '超短线作战诊断', h('span', { class: 'hint' }, '按买卖时点 / 持有天数 / 星期 / 行为统计，规则化推断')),
             h('div', { class: 'jgd-ultra-body' },
-                this.ultraDiagEl, this.ultraChartsEl, this.ultraRulesEl));
+                h('details', { class: 'jgd-ultra-fold' },
+                    h('summary', {}, '超短线诊断与可执行规则（展开）'),
+                    this.ultraDiagEl, this.ultraRulesEl),
+                this.ultraChartsEl));
+        this.weeklyEl = h('div', { class: 'jgd-chart-body' });
+        this.pnlHistEl = h('div', { class: 'jgd-chart-body' });
+        this.proTablesEl = h('div', { class: 'jgd-pro-tables' });
+        this.topStocksEl = h('div', { class: 'jgd-pro-list' });
+        this.repeatEl = h('div', { class: 'jgd-pro-list' });
+        this.behaviorEl = h('div', { class: 'jgd-behavior' });
+        this.proEl = h('div', { class: 'panel-block jgd-pro-panel' },
+            h('div', { class: 'panel-head' }, '专业交易复盘', h('span', { class: 'hint' }, '累计/月度/每周 · 时段/持有/星期 · Top股票/重复/行为')),
+            h('div', { class: 'jgd-pro-body' },
+                h('div', { class: 'jgd-pro-charts' },
+                    h('div', { class: 'jgd-ultra-chart' }, h('div', { class: 'jgd-ultra-chart-title' }, '累计实现盈亏'), this.curveEl),
+                    h('div', { class: 'jgd-ultra-chart' }, h('div', { class: 'jgd-ultra-chart-title' }, '月度盈亏'), this.monthlyEl),
+                    h('div', { class: 'jgd-ultra-chart' }, h('div', { class: 'jgd-ultra-chart-title' }, '每周盈亏'), this.weeklyEl),
+                    h('div', { class: 'jgd-ultra-chart' }, h('div', { class: 'jgd-ultra-chart-title' }, '单笔盈亏分布'), this.pnlHistEl)),
+                this.proTablesEl,
+                h('div', { class: 'jgd-pro-bottom' }, this.topStocksEl, this.repeatEl, this.behaviorEl)));
+        this.detailSearchEl = h('input', { class: 'jgd-search', placeholder: '搜索代码/名称', oninput: () => { this.detailSearch = this.detailSearchEl.value.trim(); this._renderDetail(); } });
+        this.detailSideEl = h('select', { class: 'sel sel-sm', onchange: () => { this.detailSide = this.detailSideEl.value; this._renderDetail(); } },
+            h('option', { value: 'all' }, '全部方向'), h('option', { value: '买' }, '买入'), h('option', { value: '卖' }, '卖出'));
+        this.detailExportBtn = h('button', { class: 'btn btn-xs ghost', onclick: () => this._exportCsv() }, '导出CSV');
+        this.detailHost = h('div', { class: 'jgd-detail-body' });
+        this.detailEl = h('div', { class: 'panel-block jgd-detail-panel' },
+            h('div', { class: 'panel-head' }, '成交明细（专业版）',
+                h('div', { class: 'jgd-detail-tools' }, this.detailSearchEl, this.detailSideEl, this.detailExportBtn)),
+            this.detailHost);
         this.patternTableEl = h('div', { class: 'jgd-pattern-scroll' });
         this.goodEl = h('div', { class: 'jgd-pattern-list good' });
         this.badEl = h('div', { class: 'jgd-pattern-list bad' });
@@ -187,25 +264,13 @@ export class JgdView {
             h('div', { class: 'jgd-pattern-body' },
                 h('div', { class: 'jgd-pattern-main' }, this.patternTableEl),
                 h('div', { class: 'jgd-pattern-side' }, this.goodEl, this.badEl, this.diagEl)));
-        this.extraEl = h('details', { class: 'jgd-extra' },
-            h('summary', {}, '原月度图表（历史保留，展开）'),
-            h('div', { class: 'jgd-extra-body' },
-                h('div', { class: 'jgd-grid' },
-                    h('div', { class: 'panel-block jgd-chart-panel' },
-                        h('div', { class: 'panel-head' }, '月度盈亏（毛收益）'), this.monthlyEl),
-                    h('div', { class: 'panel-block jgd-chart-panel' },
-                        h('div', { class: 'panel-head' }, '累计实现盈亏曲线'), this.curveEl),
-                    h('div', { class: 'panel-block jgd-chart-panel' },
-                        h('div', { class: 'panel-head' }, '单笔收益分布'), this.histEl),
-                    h('div', { class: 'panel-block jgd-side-panel' },
-                        h('div', { class: 'panel-head' }, 'Top 10 盈利 / 亏损回合'), this.topEl))));
         this.pageEl = h('div', { class: 'view-pad jgd-page' },
             h('div', { class: 'page-head' },
                 h('div', {}, h('div', { class: 'page-title' }, '交割单'),
                     h('div', { class: 'page-sub' }, '超短线作战视角 · 毛收益（无手续费） · 左K线买卖点 · 右按股票分组 · 规则化推断（时点/持有/行为）')),
                 h('div', { class: 'spacer' }),
-                h('div', { class: 'jgd-controls' }, h('span', { class: 'tool-label' }, '月份'), this.monthSel, this.refreshBtn)),
-            this.noteEl, this.metricsFold,
+                h('div', { class: 'jgd-controls' }, this.updateEl, h('span', { class: 'tool-label' }, '月份'), this.monthSel, this.refreshBtn)),
+            this.noteEl, this.feeBar, this.metricsEl,
             h('div', { class: 'jgd-kline-split' },
                 h('div', { class: 'panel-block jgd-kline-panel' },
                     h('div', { class: 'panel-head' }, 'K 线（买 B↑ 红 / 卖 S↓ 绿）', h('span', { class: 'hint' }, '默认 5m 最近约 10 个交易日 · 可切 1D')),
@@ -216,7 +281,8 @@ export class JgdView {
                         h('div', { class: 'jgd-sort' }, this.sortBtns.recent, this.sortBtns.pnl)),
                     this.groupMeta, this.groupHost)),
             this.ultraEl,
-            this.extraEl);
+            this.proEl,
+            this.detailEl);
         this.root.appendChild(this.pageEl);
     }
 
@@ -234,6 +300,8 @@ export class JgdView {
             const d = await API.jgd(!!refresh);
             if (!d || !d.ok) throw new Error((d && d.error) || '交割单解析失败');
             this.data = d;
+            this.lastMtime = Number(d.xlsxMtime ?? d.mtime);
+            this._updateHeaderTime(this.lastMtime);
             this.noteEl.className = 'jgd-note';
             this.noteEl.textContent = `毛收益（无手续费）· 实际成交 ${d.summary.tradeCount} 笔（买 ${d.summary.buyCount} / 卖 ${d.summary.sellCount}）· FIFO 回合 ${d.summary.roundCount} 个 · 撤单 ${d.summary.cancelCount} / 废单 ${d.summary.wasteCount}`;
             const months = d.monthly || [];
@@ -244,9 +312,9 @@ export class JgdView {
             this.monthSel.value = this.month;
             this._renderMetrics();
             this._renderCharts();
-            this._renderPatterns();
             this._renderUltra();
-            this._renderReport();
+            this._renderPro();
+            this._renderDetail();
             this._renderGroups();
             this._ensureWorkspace();
         } catch (e) {
@@ -536,18 +604,53 @@ export class JgdView {
         }
     }
 
+    _saveFee() {
+        try { localStorage.setItem('marco.jgd.fees', JSON.stringify({ ...this.fee, feeOn: this.feeOn })); } catch (e) { /* ignore */ }
+    }
+
+    _feeAmount(amount, side) {
+        const f = this.fee;
+        const comm = Math.max(Number(f.minComm) || 0, (Number(amount) || 0) * (Number(f.commWan) || 0) / 10000);
+        const transfer = (Number(amount) || 0) * (Number(f.transferWan) || 0) / 10000;
+        const stamp = side === '卖' ? (Number(amount) || 0) * (Number(f.stampQian) || 0) / 1000 : 0;
+        return comm + transfer + stamp;
+    }
+
+    _feeStats() {
+        const rounds = (this.data && this.data.rounds) || [];
+        let total = 0, fees = 0, wins = 0, gw = 0, gl = 0;
+        for (const r of rounds) {
+            const buyAmt = Number(r.buyPrice) * Number(r.qty);
+            const sellAmt = Number(r.sellPrice) * Number(r.qty);
+            const fee = this._feeAmount(buyAmt, '买') + this._feeAmount(sellAmt, '卖');
+            const net = Number(r.pnl) - fee;
+            total += net; fees += fee;
+            if (net > 0) { wins += 1; gw += net; } else if (net < 0) gl += -net;
+        }
+        const n = rounds.length;
+        const winRate = n ? wins / n * 100 : 0;
+        return { netPnl: total, fees, winRate, PF: gl ? gw / gl : (gw ? 999 : 0), expectancy: n ? total / n : 0, avgWin: wins ? gw / wins : 0, avgLoss: (n - wins) ? gl / Math.max(1, n - wins) : 0 };
+    }
+
     _renderMetrics() {
         const s = this.data.summary;
+        const f = this._feeStats();
+        const b = (this.data.ultra && this.data.ultra.behavior) || {};
+        const useNet = this.feeOn;
+        const avgLoss = useNet ? f.avgLoss : s.avgLoss;
+        const avgWin = useNet ? f.avgWin : s.avgWin;
         const cards = [
-            ['成交笔数', `${s.tradeCount}`, `买 ${s.buyCount} / 卖 ${s.sellCount}`],
-            ['FIFO 回合', `${s.roundCount}`, `胜 ${s.winCount} / 负 ${s.lossCount}`],
-            ['胜率', `${s.winRate.toFixed(2)}%`, '按回合'],
-            ['盈亏比', (s.avgLoss ? Math.abs(s.avgWin / s.avgLoss) : 0).toFixed(2), '均盈 / 均亏'],
-            ['盈利因子', s.profitFactor.toFixed(2), '总盈 / 总亏'],
-            ['累计实现盈亏', money(s.totalPnl), '毛收益 · 元'],
+            ['毛收益', money(s.totalPnl), '元 · 无手续费'],
+            ['费后收益', useNet ? money(f.netPnl) : '—', useNet ? `估算费用 ${f.fees.toFixed(0)} 元` : '勾选费后估算'],
+            ['期望值/笔', money(useNet ? f.expectancy : (s.roundCount ? s.totalPnl / s.roundCount : 0)), '每回合'],
+            ['盈亏比', (avgLoss ? Math.abs(avgWin / avgLoss) : 0).toFixed(2), '均盈 / 均亏'],
+            ['盈利因子', (useNet ? f.PF : s.profitFactor).toFixed(2), '总盈 / 总亏'],
+            ['胜率', `${(useNet ? f.winRate : s.winRate).toFixed(2)}%`, '按回合'],
             ['最大回撤', fmt(s.maxDrawdown, 2), '按回合累计'],
-            ['最大单笔', `${money(s.maxWin)} / ${money(s.maxLoss)}`, '最赚 / 最亏'],
-            ['撤单 / 废单', `${s.cancelCount} / ${s.wasteCount}`, `占委托 ${s.cancelRatio.toFixed(1)}%`],
+            ['平均持有', `${Number(s.avgHoldDays || 0).toFixed(1)}天`, 'FIFO 回合'],
+            ['交易频率', `${Number(b.avgTradesPerDay || 0).toFixed(2)}笔/日`, `${b.days || 0} 个活跃日`],
+            ['撤单率', `${Number(s.cancelRatio || 0).toFixed(1)}%`, `撤${s.cancelCount}/废${s.wasteCount}`],
+            ['单日最多', `${b.maxTradesPerDay || 0}笔`, '成交笔数'],
         ];
         clear(this.metricsEl);
         for (const [k, v, sub] of cards) {
@@ -555,6 +658,150 @@ export class JgdView {
             this.metricsEl.appendChild(h('div', { class: 'jgd-metric' },
                 h('div', { class: 'k' }, k), h('div', { class: 'v ' + cls }, v), h('div', { class: 's' }, sub)));
         }
+    }
+
+    _detailData() {
+        const month = this.month;
+        const q = this.detailSearch.toLowerCase();
+        const rows = [];
+        for (const r of (this.data.rounds || [])) {
+            const buyAmt = Number(r.buyPrice) * Number(r.qty);
+            const sellAmt = Number(r.sellPrice) * Number(r.qty);
+            const fb = this._feeAmount(buyAmt, '买');
+            const fs = this._feeAmount(sellAmt, '卖');
+            rows.push({ date: r.buyDate, time: r.buyTime || '', code: r.code, name: r.name, side: '买', qty: r.qty,
+                hands: r.qty / 100, price: r.buyPrice, amount: buyAmt, fee: fb, pnl: null, hold: null, id: r.id });
+            rows.push({ date: r.sellDate, time: r.sellTime || '', code: r.code, name: r.name, side: '卖', qty: r.qty,
+                hands: r.qty / 100, price: r.sellPrice, amount: sellAmt, fee: fs,
+                pnl: this.feeOn ? Number(r.pnl) - fb - fs : Number(r.pnl), hold: r.holdDays, id: r.id });
+        }
+        return rows.filter((x) => {
+            if (month !== MONTH_ALL && !x.date.startsWith(month)) return false;
+            if (this.detailSide !== 'all' && x.side !== this.detailSide) return false;
+            if (q && !(`${x.code} ${x.name}`.toLowerCase().includes(q))) return false;
+            return true;
+        });
+    }
+
+    _sortDetail(key) {
+        if (this.detailSort.key === key) this.detailSort.dir *= -1;
+        else this.detailSort = { key, dir: key === 'date' ? -1 : -1 };
+        this._renderDetail();
+    }
+
+    _renderDetail() {
+        if (!this.detailHost) return;
+        const rows = this._detailData();
+        const { key, dir } = this.detailSort;
+        rows.sort((a, b) => {
+            let va = a[key], vb = b[key];
+            if (key === 'date') { va = `${a.date} ${a.time}`; vb = `${b.date} ${b.time}`; }
+            if (typeof va === 'number' || typeof vb === 'number') return ((Number(va) || 0) - (Number(vb) || 0)) * dir;
+            return String(va).localeCompare(String(vb)) * dir;
+        });
+        clear(this.detailHost);
+        const cols = [['date', '日期'], ['time', '时间'], ['code', '代码'], ['name', '名称'], ['side', '方向'],
+            ['qty', '数量'], ['hands', '手'], ['price', '成交价'], ['amount', '金额'], ['fee', '费用估算'],
+            ['pnl', '盈亏'], ['hold', '持有天'], ['id', '回合']];
+        const table = h('table', { class: 'jgd-detail-table' });
+        const trh = h('tr', {});
+        for (const [k, label] of cols) {
+            const th = h('th', { class: 'sortable', title: '点击排序' }, label + (key === k ? (dir < 0 ? ' ↓' : ' ↑') : ''));
+            th.addEventListener('click', () => this._sortDetail(k));
+            trh.appendChild(th);
+        }
+        table.appendChild(h('thead', {}, trh));
+        const tb = h('tbody');
+        for (const r of rows) {
+            tb.appendChild(h('tr', { class: r.pnl == null ? '' : (r.pnl >= 0 ? 'profit' : 'loss') },
+                h('td', {}, r.date), h('td', {}, r.time), h('td', {}, r.code), h('td', {}, r.name),
+                h('td', { class: r.side === '买' ? 'up' : 'down' }, r.side),
+                h('td', { class: 'num' }, fmt(r.qty, 0)), h('td', { class: 'num' }, fmt(r.hands, 2)),
+                h('td', { class: 'num' }, fmt(r.price, 3)), h('td', { class: 'num' }, fmt(r.amount, 2)),
+                h('td', { class: 'num' }, r.fee.toFixed(2)),
+                h('td', { class: 'num ' + (r.pnl == null ? 'muted' : r.pnl >= 0 ? 'up' : 'down') }, r.pnl == null ? '—' : money(r.pnl)),
+                h('td', { class: 'num' }, r.hold == null ? '—' : r.hold),
+                h('td', { class: 'num' }, `#${r.id}`)));
+        }
+        table.appendChild(tb);
+        const hint = h('div', { class: 'jgd-detail-hint' }, `${rows.length} 行 · 买入/卖出各一行，盈亏记在卖出行 · 费用为估算`);
+        this.detailHost.appendChild(hint);
+        this.detailHost.appendChild(table);
+    }
+
+    _exportCsv() {
+        const rows = this._detailData();
+        const head = ['日期', '时间', '代码', '名称', '方向', '数量', '手', '成交价', '金额', '费用估算', '盈亏', '持有天数', '回合编号'];
+        const lines = [head.join(',')];
+        for (const r of rows) {
+            lines.push([r.date, r.time, r.code, r.name, r.side, r.qty, r.hands, r.price, r.amount.toFixed(2), r.fee.toFixed(2), r.pnl == null ? '' : r.pnl.toFixed(2), r.hold == null ? '' : r.hold, r.id].join(','));
+        }
+        const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `jgd-detail-${new Date().toISOString().slice(0, 10)}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+    }
+
+    _proTable(title, rows) {
+        const table = h('table', { class: 'jgd-pro-table' },
+            h('thead', {}, h('tr', {}, h('th', {}, '时段/档位'), h('th', {}, '回合'), h('th', {}, '胜率'), h('th', {}, '均收益'), h('th', {}, '累计盈亏'))));
+        const tb = h('tbody');
+        for (const r of (rows || [])) {
+            tb.appendChild(h('tr', {},
+                h('td', {}, r.label), h('td', { class: 'num' }, String(r.rounds)),
+                h('td', { class: 'num' }, `${Number(r.winRate || 0).toFixed(1)}%`),
+                h('td', { class: 'num ' + (Number(r.avgPct) >= 0 ? 'up' : 'down') }, `${r.avgPct >= 0 ? '+' : ''}${Number(r.avgPct).toFixed(2)}%`),
+                h('td', { class: 'num ' + (r.pnl >= 0 ? 'up' : 'down') }, money(r.pnl))));
+        }
+        table.appendChild(tb);
+        return h('div', { class: 'jgd-pro-table-wrap' }, h('div', { class: 'jgd-pro-table-title' }, title), table);
+    }
+
+    _renderPro() {
+        const d = this.data;
+        const u = d.ultra || {};
+        this.weeklyEl.innerHTML = svgBucketBars((d.weekly || []).slice(-26), 'pnl', (r) => `${r.rounds}回合 ${r.pnl >= 0 ? '+' : ''}${r.pnl.toFixed(0)}元`);
+        this.pnlHistEl.innerHTML = svgHistogram(d.pnlHistogram || []);
+        clear(this.proTablesEl);
+        this.proTablesEl.appendChild(this._proTable('买入时段效益', u.buyTime));
+        this.proTablesEl.appendChild(this._proTable('卖出时段效益', u.sellTime));
+        this.proTablesEl.appendChild(this._proTable('持有天数效益', u.hold));
+        this.proTablesEl.appendChild(this._proTable('星期效益', u.weekday));
+        const listStocks = (el, title, rows) => {
+            clear(el);
+            el.appendChild(h('div', { class: 'jgd-pro-list-title' }, title));
+            const tb = h('tbody');
+            for (const r of (rows || []).slice(0, 8)) {
+                tb.appendChild(h('tr', {}, h('td', {}, `${r.code} ${r.name || ''}`), h('td', { class: 'num' }, String(r.count)),
+                    h('td', { class: 'num ' + (r.pnl >= 0 ? 'up' : 'down') }, money(r.pnl))));
+            }
+            el.appendChild(h('table', { class: 'jgd-pro-list-table' },
+                h('thead', {}, h('tr', {}, h('th', {}, '股票'), h('th', {}, '回合'), h('th', {}, '累计'))), tb));
+        };
+        clear(this.topStocksEl);
+        const stockTable = (title, rows) => {
+            const tb = h('tbody');
+            for (const r of (rows || []).slice(0, 5)) {
+                tb.appendChild(h('tr', {}, h('td', {}, `${r.code} ${r.name || ''}`), h('td', { class: 'num' }, String(r.count)),
+                    h('td', { class: 'num ' + (r.pnl >= 0 ? 'up' : 'down') }, money(r.pnl))));
+            }
+            return h('div', { class: 'jgd-pro-list-block' }, h('div', { class: 'jgd-pro-list-title' }, title),
+                h('table', { class: 'jgd-pro-list-table' },
+                    h('thead', {}, h('tr', {}, h('th', {}, '股票'), h('th', {}, '回合'), h('th', {}, '累计'))), tb));
+        };
+        this.topStocksEl.appendChild(stockTable('Top 盈利股票', d.topStocks || []));
+        this.topStocksEl.appendChild(stockTable('Top 亏损股票', d.bottomStocks || []));
+        listStocks(this.repeatEl, '单票重复交易（≥3回合）', d.repeatStocks || []);
+        clear(this.behaviorEl);
+        const b = u.behavior || {};
+        this.behaviorEl.appendChild(h('div', { class: 'jgd-pro-list-title' }, '行为统计'));
+        this.behaviorEl.appendChild(h('div', { class: 'jgd-behavior-text' },
+            `盘中买入占比 ${Number(b.intradayRatio || 0).toFixed(1)}%（${b.intradayRounds || 0}回合/${money(b.intradayPnl || 0)}元） · ` +
+            `追高 ${b.chaseRounds || 0}回合（${money(b.chasePnl || 0)}元） · 亏损摊平 ${b.avgDownRounds || 0}回合（${money(b.avgDownPnl || 0)}元） · ` +
+            `撤单率 ${Number(b.cancelRate || 0).toFixed(1)}% · 日均成交 ${b.avgTradesPerDay || 0}笔 / 单日最多 ${b.maxTradesPerDay || 0}笔`));
     }
 
     _renderCharts() {

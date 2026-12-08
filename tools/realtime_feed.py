@@ -445,6 +445,7 @@ class RealtimeFeed:
         self.dashboard_dir = dashboard_dir
         self.data_dir = data_dir
         self.index5m_dir = os.path.join(data_dir, "INDEX_5M")
+        self.index_dir = os.path.join(data_dir, "INDEX")
         self.strategy_dir = os.path.join(data_dir, "STRATEGY", "TPO_M5")
         self.holdings_path = os.path.join(dashboard_dir, "holdings.json")
         self.get_picks = get_picks or (lambda: None)
@@ -672,20 +673,33 @@ class RealtimeFeed:
 
     # ------------------------------------------------------------ env
     def _daily_closes(self, code):
-        path = os.path.join(self.index5m_dir, code)
-        try:
-            text = _read_text(path)
-        except OSError:
-            return []
+        """优先 AIData/INDEX/<code> 日线（30列），缺失回退 INDEX_5M 聚合。"""
         daily = {}
-        for line in text.splitlines():
-            parts = line.split("|")
-            if len(parts) < 5:
-                continue
-            day = parts[0][:10]
-            close = _f(parts[4])
-            if day and close is not None:
-                daily[day] = close
+        path = os.path.join(self.index_dir, code)
+        try:
+            for line in _read_text(path).splitlines():
+                parts = line.split("|")
+                if len(parts) < 5:
+                    continue
+                day = parts[0][:10].replace('-', '')
+                close = _f(parts[4])
+                if day and close is not None:
+                    daily[day] = close
+        except OSError:
+            pass
+        if not daily:
+            path = os.path.join(self.index5m_dir, code)
+            try:
+                for line in _read_text(path).splitlines():
+                    parts = line.split("|")
+                    if len(parts) < 5 or len(parts[0]) < 10:
+                        continue
+                    day = parts[0][:10].replace('-', '')
+                    close = _f(parts[4])
+                    if day and close is not None:
+                        daily[day] = close
+            except OSError:
+                return []
         return [(d, daily[d]) for d in sorted(daily)]
 
     def _refresh_env(self, force=False):
@@ -1331,6 +1345,8 @@ class RealtimeFeed:
             "candidates": candidates,
             "holdings": holdings_out,
             "strategy": strategy,
+            "envScore": strategy.get("envScore"),
+            "envState": strategy.get("envState"),
             "nextDay": next_day,
             "strategyPlus": next_day_plus,
             "topPicks": top_picks,

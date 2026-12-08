@@ -1,19 +1,19 @@
 /* 应用入口：顶栏（数据状态/工作区/布局/联动）+ 三个视图的装配与快捷键 */
-import { API } from './api.js?v=20261106bh';
-import { Store, LAYOUTS } from './store.js?v=20261106bh';
-import { h, clear, fmtDate, toast, modalPrompt, modalConfirm, closePopover } from './util.js?v=20261106bh';
-import { WorkspaceView } from './views/workspace.js?v=20261106bh';
-import { BacktestView } from './views/backtest.js?v=20261106bh';
-import { PicksView } from './views/picks.js?v=20261106bh';
-import { RealtimeView } from './views/realtime.js?v=20261106bh';
-import { TrainingView } from './views/training.js?v=20261106bh';
-import { JgdView } from './views/jgd.js?v=20261106bh';
+import { API } from './api.js?v=20261106bk';
+import { Store, LAYOUTS } from './store.js?v=20261106bk';
+import { h, clear, fmtDate, toast, modalPrompt, modalConfirm, closePopover } from './util.js?v=20261106bk';
+import { WorkspaceView } from './views/workspace.js?v=20261106bk';
+import { BacktestView } from './views/backtest.js?v=20261106bk';
+import { PicksView } from './views/picks.js?v=20261106bk';
+import { RealtimeView } from './views/realtime.js?v=20261106bk';
+import { TrainingView } from './views/training.js?v=20261106bk';
+import { JgdView } from './views/jgd.js?v=20261106bk';
 
 const state = {
   meta: null,
   store: null,
   symbols: [],
-  view: 'realtime',
+  view: 'picks',
   views: {},
   trade: null,
 };
@@ -369,7 +369,7 @@ async function boot() {
     bindKeys();
     booted = true;
   }
-  switchView(state.view || 'workspace');
+  switchView(state.view || 'picks');
   loadSymbols();
   // 测试/调试钩子
   window.__MARCO__ = {

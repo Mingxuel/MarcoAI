@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-11-23T16:09:54",
-  "buyDate": "20261123",
-  "forTradeDate": "20261124",
+  "generatedAt": "2026-12-08T16:22:27",
+  "buyDate": "20261208",
+  "forTradeDate": "20261209",
   "approx": true,
   "strategy": "TPO_M5",
   "env": {
@@ -11,7 +11,7 @@
     "sellRule": "10:00卖出",
     "above": 1,
     "total": 3,
-    "date": "20261123",
+    "date": "20261208",
     "mode": "s6",
     "rule": "S6：沪深300上+1、创业板指上+1、中证银行≤MA60+1",
     "details": [
@@ -19,32 +19,45 @@
         "code": "000300.SH",
         "name": "沪深300",
         "ok": true,
-        "date": "20261123",
-        "close": 3958.29,
-        "ma60": 4294.86,
+        "date": "20261208",
+        "close": 4013.84,
+        "ma60": 4189.31,
         "above": false
       },
       {
         "code": "399006.SZ",
         "name": "创业板指",
         "ok": true,
-        "date": "20261123",
-        "close": 2280.2,
-        "ma60": 2942.36,
+        "date": "20261208",
+        "close": 2335.84,
+        "ma60": 2751.7,
         "above": false
       },
       {
         "code": "399986.SZ",
         "name": "中证银行",
         "ok": true,
-        "date": "20261123",
-        "close": 8179.89,
-        "ma60": 7681.11,
+        "date": "20261208",
+        "close": 8009.34,
+        "ma60": 7806.46,
         "above": true
       }
     ]
   },
-  "firstPick": null,
-  "buyList": [],
+  "firstPick": {
+    "code": "600839.SH",
+    "name": "四川长虹",
+    "buyPrice": 9.38,
+    "marketValue": 42734516561.92
+  },
+  "buyList": [
+    {
+      "code": "600839.SH",
+      "name": "四川长虹",
+      "buyPrice": 9.38,
+      "marketValue": 42734516561.92,
+      "ma5Pred": true
+    }
+  ],
   "candidates": []
 }

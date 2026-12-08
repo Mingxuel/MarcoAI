@@ -52,6 +52,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AIDATA = os.path.join(ROOT, "AIData")
 DIR_1D = os.path.join(AIDATA, "1D")
+DIR_INDEX = os.path.join(AIDATA, "INDEX")
 DIR_INDEX_5M = os.path.join(AIDATA, "INDEX_5M")
 OUT_DIR = os.path.join(AIDATA, "NEXT_DAY")
 OUT_FILE = os.path.join(OUT_DIR, "strategy.json")            # 主名单（默认 TPO_M5+）
@@ -220,10 +221,34 @@ def _market_value(parts: list[str], float_share: int) -> float:
     return float_share * float(parts[_C_CLOSE])
 
 
-def _daily_index_closes(code: str) -> list[tuple[str, float]]:
-    """指数日线：vipdoc lday *.day 原始日线；缺失回退 INDEX_5M 聚合日线。"""
+def _index_closes_from_aidata(code: str) -> dict[str, float]:
+    """AIData/INDEX/<code>（加工日线；date + OHLC，取 close=第5列）→ {YYYYMMDD: close}。"""
+    path = os.path.join(DIR_INDEX, code)
+    out: dict[str, float] = {}
+    try:
+        for line in _read_text(path).splitlines():
+            parts = line.strip().split("|")
+            if len(parts) < 5:
+                continue
+            day = parts[0].strip().replace("-", "")[:8]
+            if len(day) != 8 or not day.isdigit():
+                continue
+            try:
+                cl = float(parts[4])
+            except ValueError:
+                continue
+            if cl > 0:
+                out[day] = cl
+    except OSError:
+        return {}
+    return out
+
+
+def _index_closes_from_lday(code: str) -> dict[str, float]:
+    """vipdoc lday *.day 原始日线 → {YYYYMMDD: close/100}（可能滞后于管道数据）。"""
     mkt = "sh" if code.upper().endswith(".SH") else "sz"
     base = os.path.join(os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc"), mkt, "lday", mkt + code[:6])
+    out: dict[str, float] = {}
     for ext in (".day", ".lday"):
         fp = base + ext
         if not os.path.isfile(fp):
@@ -232,7 +257,6 @@ def _daily_index_closes(code: str) -> list[tuple[str, float]]:
             raw = open(fp, "rb").read()
         except OSError:
             continue
-        out = {}
         for i in range(len(raw) // 32):
             try:
                 date, _op, _hi, _lo, cl, _amt, _vol, _r = struct.unpack("<IIIIIfII", raw[i * 32:(i + 1) * 32])
@@ -243,8 +267,12 @@ def _daily_index_closes(code: str) -> list[tuple[str, float]]:
             if 1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31 and cl > 0:
                 out[f"{y}{mo:02d}{da:02d}"] = cl / 100.0
         if out:
-            return [(d, out[d]) for d in sorted(out)]
-    # 回退 INDEX_5M 聚合
+            return out
+    return out
+
+
+def _index_closes_from_index5m(code: str) -> dict[str, float]:
+    """INDEX_5M/<code>（5m 按日聚合最后收盘）→ {YYYYMMDD: close}。"""
     path = os.path.join(DIR_INDEX_5M, code)
     daily: dict[str, float] = {}
     try:
@@ -253,13 +281,30 @@ def _daily_index_closes(code: str) -> list[tuple[str, float]]:
             if len(parts) < 5:
                 continue
             day = parts[0][:10].replace("-", "")
+            if len(day) != 8 or not day.isdigit():
+                continue
             try:
                 daily[day] = float(parts[4])
             except ValueError:
                 continue
     except OSError:
-        return []
-    return [(d, daily[d]) for d in sorted(daily)]
+        return {}
+    return daily
+
+
+def _daily_index_closes(code: str) -> list[tuple[str, float]]:
+    """指数日线来源（与 Marco task-94 同口径）：**优先 AIData/INDEX/<code>**，
+    缺失日期再合并 vipdoc lday、INDEX_5M 聚合（同日期以 AIData/INDEX 为准）。
+
+    说明：vipdoc lday 指数常滞后（当前只到 12-04）、且缺 399986.SZ→sh 路径，
+    必须先读 AIData/INDEX（管道 25/30 列，含 12-07），银行指数缺失时用 INDEX_5M 补齐。
+    """
+    merged: dict[str, float] = {}
+    for getter in (_index_closes_from_aidata, _index_closes_from_lday, _index_closes_from_index5m):
+        for day, close in getter(code).items():
+            if close > 0:
+                merged.setdefault(day, close)
+    return [(d, merged[d]) for d in sorted(merged)]
 
 
 _LDAY_BARS_CACHE: dict[str, dict[str, tuple[float, float, float, float]]] = {}
