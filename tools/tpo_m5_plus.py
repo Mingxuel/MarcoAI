@@ -5,8 +5,8 @@
 规则（用户拍板，单条件）：
   对 TPO_M5 每个卖出日 D 的候选（文件首行为实际买入首选），取买入日 B（D 的前一交易日）的
   **原始日线**（vipdoc lday）：
-      (B收盘 - B最低) / B最低 >= REBOUND_MAX(=3%)  → 当日空仓不买（整日跳过）
-  即：买入日盘中已从最低点反抽 ≥3%，不追（避免追高）。
+      (B收盘 - B最低) / B前一日收盘 >= REBOUND_MAX(=3%)  → 当日空仓不买（整日跳过）
+  即：买入日盘中已自最低点反抽 ≥3%（分母=昨日收盘），不追（避免追高）。
   阈值做成常量 REBOUND_MAX，便于调整。
 
 输入：AIData/STRATEGY/TPO_M5/<YYYYMMDD>（每行 code|name|market_value|T-0|25列加工数据|stop_loss）
@@ -152,21 +152,25 @@ def evaluate(limit_from: str | None = None, limit_to: str | None = None) -> dict
             bar = bars.get(buy_date)
             if bar:
                 op, _hi, lo, cl = bar
-                rebound = (cl - lo) / lo if lo > 0 else 0.0
-                decision["rebound"] = rebound
                 prev_close = None
                 i = index.get(buy_date)
                 if i is not None and i >= 1:
                     prev_bar = bars.get(dates[i - 1])
                     if prev_bar:
                         prev_close = prev_bar[3]
+                # 反抽幅度分母 = 买入日「昨日收盘价」（用户 2026-12 拍板；无昨收则不过滤）
+                if prev_close and prev_close > 0:
+                    rebound = (cl - lo) / prev_close
+                    decision["rebound"] = rebound
+                    if rebound >= REBOUND_MAX:
+                        decision["keep"] = False
+                else:
+                    decision["rebound"] = None
                 if prev_close:
                     decision["openChg"] = op / prev_close - 1.0
                 sell_bar = bars.get(sell_date)
                 if sell_bar:
                     decision["refReturn"] = sell_bar[3] / cl - 1.0
-                if rebound >= REBOUND_MAX:
-                    decision["keep"] = False
         decision["raw"] = raw
         days.append(decision)
 
@@ -210,7 +214,7 @@ def run(from_date: str | None = None, to_date: str | None = None,
         written = write_strategy(result)
         log(f"[写入] {written} 个日期文件 → {DST_DIR}")
     log(f"[统计] TPO_M5 交易日 {result['total']} 个（非空 {len([d for d in result['days'] if not d.get('empty')])}），"
-        f"过滤空仓 {result['skipCount']} 个，保留 {result['keepCount']} 个（阈值 (收-低)/低 ≥ {REBOUND_MAX:.0%}）")
+        f"过滤空仓 {result['skipCount']} 个，保留 {result['keepCount']} 个（阈值 (收-低)/昨收 ≥ {REBOUND_MAX:.0%}）")
     if result["skipped"]:
         log("[过滤日清单] 日期 | 买入日 | 代码 | 开盘涨跌% | 反抽% | 原收益%(T-0收盘卖)")
         for d in result["skipped"]:

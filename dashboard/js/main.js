@@ -1,13 +1,13 @@
 /* 应用入口：顶栏（数据状态/工作区/布局/联动）+ 三个视图的装配与快捷键 */
-import { API } from './api.js?v=20261106bk';
-import { Store, LAYOUTS } from './store.js?v=20261106bk';
-import { h, clear, fmtDate, toast, modalPrompt, modalConfirm, closePopover } from './util.js?v=20261106bk';
-import { WorkspaceView } from './views/workspace.js?v=20261106bk';
-import { BacktestView } from './views/backtest.js?v=20261106bk';
-import { PicksView } from './views/picks.js?v=20261106bk';
-import { RealtimeView } from './views/realtime.js?v=20261106bk';
-import { TrainingView } from './views/training.js?v=20261106bk';
-import { JgdView } from './views/jgd.js?v=20261106bk';
+import { API } from './api.js?v=20261210a';
+import { Store, LAYOUTS } from './store.js?v=20261210a';
+import { h, clear, fmtDate, toast, modalPrompt, modalConfirm, closePopover } from './util.js?v=20261210a';
+import { WorkspaceView } from './views/workspace.js?v=20261210a';
+import { BacktestView } from './views/backtest.js?v=20261210a';
+import { PicksView } from './views/picks.js?v=20261210a';
+import { RealtimeView } from './views/realtime.js?v=20261210a';
+import { TrainingView } from './views/training.js?v=20261210a';
+import { JgdView } from './views/jgd.js?v=20261210a';
 
 const state = {
   meta: null,

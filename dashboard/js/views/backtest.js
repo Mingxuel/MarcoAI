@@ -1,8 +1,8 @@
 /* 策略回测页：策略/买入/卖出三选择 + 8 指标卡 + 资金 K 线 + 月/季/年 + 收益分布 */
-import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261106bk';
-import { API } from '../api.js?v=20261106bk';
-import { CapitalChart } from '../chart_adapter.js?v=20261106bk';
-import { ChartDrawings } from '../chart_drawings.js?v=20261106bk';
+import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261210a';
+import { API } from '../api.js?v=20261210a';
+import { CapitalChart } from '../chart_adapter.js?v=20261210a';
+import { ChartDrawings } from '../chart_drawings.js?v=20261210a';
 
 const PICK_MODES = [
   { id: 'first', label: 'first · 当日候选第一只（单票）' },
@@ -192,7 +192,7 @@ export class BacktestView {
     if (!sub) return;
     const plus = this.strategy === 'TPO_M5_PLUS';
     sub.textContent = plus
-      ? 'TPO_M5+ · T-1反抽≥3% 空仓 · 基准138 / 跳过41 · 情绪按当日收盘计算 · 与离线看板一致'
+      ? 'TPO_M5+ · T-1反抽≥3%（/昨收） 空仓 · 基准138 / 跳过41 · 情绪按当日收盘计算 · 与离线看板一致'
       : '默认 B+ 新卖法（2026 起生效；此前回退现状） · 情绪按当日收盘计算 · 口径与离线看板一致';
   }
 

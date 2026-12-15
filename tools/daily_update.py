@@ -11,7 +11,7 @@
   4. 一条龙更新（复用 Run.py 的现有逻辑）：UPDATE_ALL(最近12个月涨停股口径)。
      同花顺板块默认【自动更新】（--no-ths 可跳过）；Gitee 默认不上传（--with-git）。
   5. 由日线聚合生成周线/月线 → AIData/1W、1MONTH（个股）与 INDEX_1W、INDEX_1MONTH（指数）。
-  6. 生成 TPO_M5+ 策略数据 → AIData/STRATEGY/TPO_M5_PLUS（TPO_M5 + T-1 (收-低)/低≥3% 过滤；失败不阻断）。
+  6. 生成 TPO_M5+ 策略数据 → AIData/STRATEGY/TPO_M5_PLUS（TPO_M5 + T-1 (收-低)/昨收≥3% 过滤；失败不阻断）。
   7. 生成下一交易日名单（默认策略 TPO_M5+）→ AIData/NEXT_DAY/strategy.json；另出 TPO_M5 对照 strategy_tpom5.json。
   8. 重启新 UI 服务（dashboard_server，8765）。
 
@@ -483,11 +483,11 @@ def step_build_periods(dry_run: bool) -> dict:
 def step_strategy_plus(dry_run: bool) -> dict:
     """在 UPDATE_STRATEGY_TPO_M5 之后生成 TPO_M5+ 策略数据（TPO_M5 + T-1 反抽过滤）。
 
-    规则：买入日 B 原始日线 (收盘-最低)/最低 >= 3% → 当日空仓；输出 AIData/STRATEGY/TPO_M5_PLUS。
+    规则：买入日 B 原始日线 (收盘-最低)/昨日收盘 >= 3% → 当日空仓；输出 AIData/STRATEGY/TPO_M5_PLUS。
     子进程调用 tools/tpo_m5_plus.py；失败不阻断主流程，只在 summary 里标记。
     """
     if dry_run:
-        note = "将生成 TPO_M5+ 策略数据（TPO_M5 + T-1 (收-低)/低≥3% 过滤）→ AIData/STRATEGY/TPO_M5_PLUS"
+        note = "将生成 TPO_M5+ 策略数据（TPO_M5 + T-1 (收-低)/昨收≥3% 过滤）→ AIData/STRATEGY/TPO_M5_PLUS"
         log("[6/8] " + note)
         return {"step": "strategy_plus", "ok": True, "dry_run": True, "note": note}
     log("[6/8] 生成 TPO_M5+ 策略数据（T-1 反抽过滤）...")

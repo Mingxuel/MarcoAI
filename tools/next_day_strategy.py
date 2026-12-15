@@ -7,7 +7,7 @@
 
 默认 --strategy TPO_M5_PLUS（= TPO_M5 + T-1 二次过滤）：在 TPO_M5 候选基础上，检查
 买入日 B（= buyDate，今晚）所选首选的**原始日线**（vipdoc lday）：
-(收盘-最低)/最低 >= 3% → 当日空仓不买（输出 firstPick=null / buyList=[]，含 filter 字段）。
+(收盘-最低)/昨日收盘 >= 3% → 当日空仓不买（输出 firstPick=null / buyList=[]，含 filter 字段）。
 --strategy TPO_M5 时输出 TPO_M5 原版对照（默认文件 AIData/NEXT_DAY/strategy_tpom5.json）。
 
 选股条件与 SZ200Strategy 的 TPO_M5 完全一致（T-0 视角）：
@@ -65,7 +65,7 @@ STRATEGY_PLUS = "TPO_M5_PLUS"
 STRATEGIES = (STRATEGY, STRATEGY_PLUS)
 DEFAULT_STRATEGY = STRATEGY_PLUS  # 默认策略 = TPO_M5+（主名单写 strategy.json）
 MAX_RATIO = 3.0
-REBOUND_MAX = 0.03          # TPO_M5+：买入日 (收-低)/低 ≥ 3% → 当日空仓
+REBOUND_MAX = 0.03          # TPO_M5+：买入日 (收-低)/昨收 ≥ 3% → 当日空仓
 MARKET_MIN = 2e10          # 200 亿
 MARKET_MAX = 1.3e11        # 1300 亿
 
@@ -456,12 +456,12 @@ def generate(buy_date: str, strategy: str = DEFAULT_STRATEGY) -> dict:
         first_pick = None
 
     # ===== TPO_M5+：T-1（买入日 B）二次过滤 =====
-    # 规则（用户拍板）：买入日 B 原始日线 (收盘-最低)/最低 >= REBOUND_MAX(3%) → 当日空仓不买
+    # 规则（用户拍板 2026-12）：买入日 B 原始日线 (收盘-最低)/**昨日收盘** >= REBOUND_MAX(3%) → 当日空仓不买
     filter_info = None
     if strategy == STRATEGY_PLUS:
         filter_info = {"applied": True, "threshold": REBOUND_MAX, "hit": False,
                        "code": None, "rebound": None,
-                       "rule": "买入日(收盘-最低)/最低 >= 3% → 当日空仓"}
+                       "rule": "买入日(收盘-最低)/昨日收盘 >= 3% → 当日空仓"}
         if first_pick is not None:
             code = first_pick["code"]
             bar = _lday_bars(code).get(t1)
@@ -471,10 +471,25 @@ def generate(buy_date: str, strategy: str = DEFAULT_STRATEGY) -> dict:
                 filter_info["note"] = f"缺 {code} 原始日线，保守空仓"
             else:
                 _op, _hi, lo, cl = bar
-                rebound = (cl - lo) / lo if lo > 0 else 0.0
-                filter_info["rebound"] = round(rebound, 6)
-                if rebound >= REBOUND_MAX:
-                    filter_info["hit"] = True
+                prev_close = None
+                try:
+                    tds = load_trading_dates()
+                    i = tds.index(t1)
+                    if i >= 1:
+                        prev_bar = _lday_bars(code).get(tds[i - 1])
+                        if prev_bar:
+                            prev_close = prev_bar[3]
+                except (ValueError, IndexError):
+                    prev_close = None
+                if prev_close and prev_close > 0:
+                    rebound = (cl - lo) / prev_close
+                    filter_info["rebound"] = round(rebound, 6)
+                    filter_info["prevClose"] = round(prev_close, 3)
+                    if rebound >= REBOUND_MAX:
+                        filter_info["hit"] = True
+                else:
+                    filter_info["rebound"] = None
+                    filter_info["note"] = "缺昨日收盘价，未应用过滤"
         if filter_info["hit"]:
             log(f"[TPO_M5+] 命中 T-1 过滤（{filter_info.get('code')} "
                 f"rebound={filter_info.get('rebound')}）→ 当日空仓")

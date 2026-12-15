@@ -1,7 +1,7 @@
 /* 交割单：左 K 线 + 右按股票分组；原月度图表/报告收在下方折叠 */
-import { h, clear, fmt } from '../util.js?v=20261106bk';
-import { API } from '../api.js?v=20261106bk';
-import { WorkspaceView } from './workspace.js?v=20261106bk';
+import { h, clear, fmt } from '../util.js?v=20261210a';
+import { API } from '../api.js?v=20261210a';
+import { WorkspaceView } from './workspace.js?v=20261210a';
 
 const MONTH_ALL = '__all__';
 const money = (v) => `${Number(v) >= 0 ? '+' : ''}${fmt(Number(v || 0), 2)}`;

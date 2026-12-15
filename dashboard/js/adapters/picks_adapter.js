@@ -182,7 +182,7 @@ export class PicksAdapter {
       const list = (picks[date] || []).map((s) => this._row(s, date, cand));
       const filtered = (data && data.filteredDates || []).includes(date);
       groups.push({ date, cand, rows: list, filtered,
-        emptyText: filtered ? '过滤/空仓（T-1反抽≥3%）' : null });
+        emptyText: filtered ? '过滤/空仓（T-1反抽≥3%（/昨收））' : null });
       rows.push(...list);
     }
     return { groups, rows, tpoGroups };
