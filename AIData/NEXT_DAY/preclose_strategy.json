@@ -1,7 +1,7 @@
 {
- "generatedAt": "2026-12-14T14:40:51",
- "buyDate": "20261214",
- "forTradeDate": "20261215",
+ "generatedAt": "2026-12-17T14:41:13",
+ "buyDate": "20261217",
+ "forTradeDate": "20261218",
  "approx": true,
  "preclose": true,
  "strategy": "TPO_M5",
@@ -12,7 +12,7 @@
   "sellRule": "10:00卖出",
   "above": 1,
   "total": 3,
-  "date": "20261211",
+  "date": "20261216",
   "mode": "s6",
   "rule": "S6：沪深300上+1、创业板指上+1、中证银行≤MA60+1",
   "details": [
@@ -20,27 +20,27 @@
     "code": "000300.SH",
     "name": "沪深300",
     "ok": true,
-    "date": "20261211",
-    "close": 3989.75,
-    "ma60": 4161.32,
+    "date": "20261216",
+    "close": 3995.2,
+    "ma60": 4135.33,
     "above": false
    },
    {
     "code": "399006.SZ",
     "name": "创业板指",
     "ok": true,
-    "date": "20261211",
-    "close": 2316.96,
-    "ma60": 2699.47,
+    "date": "20261216",
+    "close": 2359.21,
+    "ma60": 2649.85,
     "above": false
    },
    {
     "code": "399986.SZ",
     "name": "中证银行",
     "ok": true,
-    "date": "20261211",
-    "close": 8015.58,
-    "ma60": 7831.76,
+    "date": "20261216",
+    "close": 7919.0,
+    "ma60": 7848.2,
     "above": true
    }
   ]

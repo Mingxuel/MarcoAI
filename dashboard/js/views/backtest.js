@@ -153,6 +153,7 @@ export class BacktestView {
     this.sellMode = DEFAULT_SELL_MODE;
     this.maOn = { 5: true, 10: false, 20: false, 30: false, 60: false, 120: false };
     this.data = null;
+    this.returnYear = null;
     this.chart = null;
     this.capChart = null;
     this.draw = null;
@@ -309,6 +310,47 @@ export class BacktestView {
     }
   }
 
+  _renderRetBody() {
+    const d = this.data || {};
+    const yr = this.returnYear || 'all';
+    const monthAll = retItems(d.monthRet).map((x) => ({ key: String(x.k), label: retLabel('m', x.k), ret: x.ret }));
+    const qAll = retItems(d.quarterRet).map((x) => ({ key: String(x.k), label: retLabel('q', x.k), ret: x.ret }));
+    const yAll = retItems(d.yearRet).map((x) => ({ key: String(x.k), label: retLabel('y', x.k), ret: x.ret }));
+    let monthItems = monthAll;
+    let quarterItems = qAll;
+    let yearItems = yAll;
+    if (yr !== 'all') {
+      const mMap = new Map(monthAll.map((x) => [x.key, x.ret]));
+      const qMap = new Map(qAll.map((x) => [x.key, x.ret]));
+      monthItems = [];
+      for (let m = 1; m <= 12; m++) {
+        const k = `${yr}${String(m).padStart(2, '0')}`;
+        monthItems.push({ label: `${yr}-${String(m).padStart(2, '0')}`, ret: mMap.has(k) ? mMap.get(k) : 0 });
+      }
+      quarterItems = [];
+      for (let q = 1; q <= 4; q++) {
+        const k = `${yr}Q${q}`;
+        quarterItems.push({ label: `${yr} Q${q}`, ret: qMap.has(k) ? qMap.get(k) : 0 });
+      }
+      yearItems = yAll.filter((x) => x.key === yr);
+      if (!yearItems.length) yearItems = [{ key: yr, label: yr, ret: 0 }];
+    }
+    clear(this.retBodyEl);
+    if (this.retHintEl) {
+      this.retHintEl.textContent = yr === 'all'
+        ? `全部年份（全区间累计 ${d.metrics && d.metrics.totalReturn != null ? (Number(d.metrics.totalReturn) >= 0 ? '+' : '') + Number(d.metrics.totalReturn).toFixed(1) + '%' : '—'}）`
+        : `${yr} 年 · 全区间累计 ${d.metrics && d.metrics.totalReturn != null ? (Number(d.metrics.totalReturn) >= 0 ? '+' : '') + Number(d.metrics.totalReturn).toFixed(1) + '%' : '—'}`;
+    }
+    if (monthItems.length || quarterItems.length || yearItems.length) {
+      this.retBodyEl.appendChild(h('div', { class: 'ret-cols' },
+        barCol('月度盈亏', monthItems),
+        barCol('季度盈亏', quarterItems),
+        barCol('年度盈亏' + (yr !== 'all' ? `（${yr} 合计）` : ''), yearItems)));
+    } else {
+      this.retBodyEl.appendChild(h('div', { class: 'empty-box' }, '该策略无月度/季度/年度收益数据'));
+    }
+  }
+
   _renderError(msg) {
     clear(this.bodyEl);
     this.bodyEl.appendChild(h('div', { class: 'error-box' },
@@ -334,19 +376,34 @@ export class BacktestView {
       metricCard('maxWinStreak', m.maxWinStreak, ' 次', { label: '最大连赢', digits: 0 }),
       metricCard('maxLossStreak', m.maxLossStreak, ' 次', { label: '最大连亏', digits: 0 }));
 
-    // —— 月/季/年收益 ——
-    const monthItems = retItems(d.monthRet).map((x) => ({ label: retLabel('m', x.k), ret: x.ret }));
-    const quarterItems = retItems(d.quarterRet).map((x) => ({ label: retLabel('q', x.k), ret: x.ret }));
-    const yearItems = retItems(d.yearRet).map((x) => ({ label: retLabel('y', x.k), ret: x.ret }));
+    // —— 月/季/年收益（带年份选择；顶部指标卡保持全区间口径）——
+    const yearSet = new Set();
+    for (const arr of [d.monthRet, d.quarterRet, d.yearRet]) {
+      for (const x of retItems(arr)) {
+        const m = String(x.k || '').match(/^(\d{4})/);
+        if (m) yearSet.add(m[1]);
+      }
+    }
+    const years = [...yearSet].sort();
+    if (!this.returnYear || (this.returnYear !== 'all' && !years.includes(this.returnYear))) {
+      this.returnYear = years.length ? years[years.length - 1] : 'all';
+    }
+    this.retYearSel = h('select', { class: 'sel sel-sm bt-ret-year', title: '选择年份，筛选下方月度/季度/年度盈亏' });
+    this.retYearSel.appendChild(h('option', { value: 'all' }, '全部'));
+    for (const y of [...years].reverse()) this.retYearSel.appendChild(h('option', { value: y }, y));
+    this.retYearSel.value = this.returnYear;
+    this.retYearSel.addEventListener('change', () => { this.returnYear = this.retYearSel.value; this._renderRetBody(); });
+    this.retHintEl = h('span', { class: 'hint bt-ret-hint' });
+    this.retBodyEl = h('div', { class: 'panel-body' });
     const retPanel = h('div', { class: 'panel-block' },
-      h('div', { class: 'panel-head' }, '盈亏汇总', h('span', { class: 'hint' }, '月度 / 季度 / 年度（按真实周期）')),
-      h('div', { class: 'panel-body' },
-        (monthItems.length || quarterItems.length || yearItems.length)
-          ? h('div', { class: 'ret-cols' },
-            barCol('月度盈亏', monthItems),
-            barCol('季度盈亏', quarterItems),
-            barCol('年度盈亏', yearItems))
-          : h('div', { class: 'empty-box' }, '该策略无月度/季度/年度收益数据')));
+      h('div', { class: 'panel-head' }, '盈亏汇总',
+        h('span', { class: 'bt-ret-scope' }, '所选年份收益'),
+        this.retYearSel,
+        this.retHintEl),
+      this.retBodyEl);
+    this._renderRetBody();
+    const metricScope = h('div', { class: 'bt-metric-scope' },
+      '顶部指标卡为全区间口径（不随年份筛选） · 下方使用「所选年份收益」');
 
     // —— 资金曲线（线段）+ 指数叠加（百分比，起点=0%） ——
     const idxBoxes = h('div', { class: 'bt-index-sel' });
@@ -405,7 +462,7 @@ export class BacktestView {
         h('div', { class: 'bt-sub-sep' }, '情绪指数（0 轴，当日收盘）'),
         this.sentLegend, this.sentHost, this.sentTip));
 
-    const leftCol = h('div', { class: 'bt-col bt-col-left' }, metrics, retPanel, capPanel);
+    const leftCol = h('div', { class: 'bt-col bt-col-left' }, metrics, metricScope, retPanel, capPanel);
     const rightCol = h('div', { class: 'bt-col bt-col-right' }, this.comboPanel);
     this.bodyEl.appendChild(h('div', { class: 'bt-grid bt-layout2' }, leftCol, rightCol));
     this.bodyEl.appendChild(distPanel);

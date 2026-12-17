@@ -72,3 +72,9 @@
 
 .bt-combo-body > .cd-toolbar { position: static; align-self: flex-start; max-width: 100%; margin-bottom: 4px; flex-wrap: wrap; }
 .bt-combo-body > .cd-props { position: static; align-self: flex-start; margin-bottom: 4px; }
+
+/* 盈亏汇总年份选择 */
+.bt-ret-scope { font-size: 9.5px; color: #93c5fd; border: 1px solid rgba(59,130,246,.35); background: rgba(59,130,246,.12); border-radius: 4px; padding: 1px 5px; margin-left: 2px; white-space: nowrap; }
+.bt-ret-year { padding: 2px 5px; font-size: 10.5px; max-width: 86px; }
+.bt-ret-hint { color: #64748b !important; font-size: 9.5px; margin-left: auto; white-space: nowrap; }
+.bt-metric-scope { font-size: 9px; color: #64748b; padding: 0 2px 1px; margin-top: -2px; }
