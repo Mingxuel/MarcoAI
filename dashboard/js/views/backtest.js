@@ -1,8 +1,8 @@
 /* 策略回测页：策略/买入/卖出三选择 + 8 指标卡 + 资金 K 线 + 月/季/年 + 收益分布 */
-import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261210a';
-import { API } from '../api.js?v=20261210a';
-import { CapitalChart } from '../chart_adapter.js?v=20261210a';
-import { ChartDrawings } from '../chart_drawings.js?v=20261210a';
+import { h, clear, fmt, pct, n, toast } from '../util.js?v=20261224a';
+import { API } from '../api.js?v=20261224a';
+import { CapitalChart } from '../chart_adapter.js?v=20261224a';
+import { ChartDrawings } from '../chart_drawings.js?v=20261224a';
 
 const PICK_MODES = [
   { id: 'first', label: 'first · 当日候选第一只（单票）' },
@@ -102,7 +102,7 @@ function barCol(title, items) {
     const w = (Math.abs(v) / maxAbs) * 50;
     const left = v >= 0 ? 50 : 50 - w;
     return h('div', { class: 'ret-row' },
-      h('span', { class: 'ret-lbl' }, x.label),
+      h('span', { class: 'ret-lbl' }, x.label, x.cnt != null ? h('span', { class: 'ret-cnt' }, `${x.cnt}`) : null),
       h('span', { class: 'ret-track' },
         h('span', { class: 'mid' }),
         h('span', { class: 'ret-bar ' + (v >= 0 ? 'up' : 'down'), style: `left:${left}%;width:${w}%` })),
@@ -313,27 +313,27 @@ export class BacktestView {
   _renderRetBody() {
     const d = this.data || {};
     const yr = this.returnYear || 'all';
-    const monthAll = retItems(d.monthRet).map((x) => ({ key: String(x.k), label: retLabel('m', x.k), ret: x.ret }));
-    const qAll = retItems(d.quarterRet).map((x) => ({ key: String(x.k), label: retLabel('q', x.k), ret: x.ret }));
-    const yAll = retItems(d.yearRet).map((x) => ({ key: String(x.k), label: retLabel('y', x.k), ret: x.ret }));
+    const monthAll = retItems(d.monthRet).map((x) => ({ key: String(x.k), label: retLabel('m', x.k), ret: x.ret, cnt: x.cnt }));
+    const qAll = retItems(d.quarterRet).map((x) => ({ key: String(x.k), label: retLabel('q', x.k), ret: x.ret, cnt: x.cnt }));
+    const yAll = retItems(d.yearRet).map((x) => ({ key: String(x.k), label: retLabel('y', x.k), ret: x.ret, cnt: x.cnt }));
     let monthItems = monthAll;
     let quarterItems = qAll;
     let yearItems = yAll;
     if (yr !== 'all') {
-      const mMap = new Map(monthAll.map((x) => [x.key, x.ret]));
-      const qMap = new Map(qAll.map((x) => [x.key, x.ret]));
+      const mMap = new Map(monthAll.map((x) => [x.key, x]));
+      const qMap = new Map(qAll.map((x) => [x.key, x]));
       monthItems = [];
       for (let m = 1; m <= 12; m++) {
         const k = `${yr}${String(m).padStart(2, '0')}`;
-        monthItems.push({ label: `${yr}-${String(m).padStart(2, '0')}`, ret: mMap.has(k) ? mMap.get(k) : 0 });
+        monthItems.push({ label: `${yr}-${String(m).padStart(2, '0')}`, ret: mMap.has(k) ? mMap.get(k).ret : 0, cnt: mMap.has(k) ? mMap.get(k).cnt : 0 });
       }
       quarterItems = [];
       for (let q = 1; q <= 4; q++) {
         const k = `${yr}Q${q}`;
-        quarterItems.push({ label: `${yr} Q${q}`, ret: qMap.has(k) ? qMap.get(k) : 0 });
+        quarterItems.push({ label: `${yr} Q${q}`, ret: qMap.has(k) ? qMap.get(k).ret : 0, cnt: qMap.has(k) ? qMap.get(k).cnt : 0 });
       }
       yearItems = yAll.filter((x) => x.key === yr);
-      if (!yearItems.length) yearItems = [{ key: yr, label: yr, ret: 0 }];
+      if (!yearItems.length) yearItems = [{ key: yr, label: yr, ret: 0, cnt: 0 }];
     }
     clear(this.retBodyEl);
     if (this.retHintEl) {
@@ -431,9 +431,10 @@ export class BacktestView {
 
     // —— 收益分布 ——
     const dist = d.dist || {};
+    const dist10 = d.dist10 || {};
     const recent = (arr) => (arr || []).filter((x) => x != null).slice(-20);
     const distPanel = h('div', { class: 'panel-block' },
-      h('div', { class: 'panel-head' }, '每日涨跌幅分布', h('span', { class: 'hint' }, '1% 一档，−10% ~ +10% · 最近 20 日 / 全部')),
+      h('div', { class: 'panel-head' }, '每日涨跌幅分布', h('span', { class: 'hint' }, '1% 一档，−10% ~ +10% · 最近 20 日 / 全部 / 最近 20 日 10 点（9:30–10:00）')),
       h('div', { class: 'panel-body' },
         h('div', { class: 'dist-groups' },
           h('div', { class: 'dist-group' },
@@ -445,7 +446,12 @@ export class BacktestView {
             h('div', { class: 'dist-group-h' }, '全部'),
             h('div', { class: 'dist-grid' },
               distBox('开盘', dist.open), distBox('最高', dist.high),
-              distBox('最低', dist.low), distBox('收盘', dist.close))))));
+              distBox('最低', dist.low), distBox('收盘', dist.close))),
+          h('div', { class: 'dist-group' },
+            h('div', { class: 'dist-group-h' }, '最近 20 日 10 点（9:30–10:00）'),
+            h('div', { class: 'dist-grid' },
+              distBox('开盘', recent(dist10.open)), distBox('最高', recent(dist10.high)),
+              distBox('最低', recent(dist10.low)), distBox('10:00', recent(dist10.close)))))));
 
     // —— 右列：资金蜡烛主图 + 情绪副图（同一卡片） ——
     this.candleHost = h('div', { class: 'bt-candle-chart' });

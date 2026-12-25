@@ -26,7 +26,7 @@ MIN_COMMISSION = 5.0
 STAMP_RATE = 5e-4
 DEFAULT_STOP = -0.05
 CACHE_TTL = 3600.0
-ENGINE_VERSION = 16  # 16: 指数日线优先 AIData/INDEX（30列），缺失回退 vipdoc/INDEX_5M（task-94）
+ENGINE_VERSION = 18  # 18: 新增 dist10（9:30-10:00 区间开盘/最高/最低/10:00收盘分布）
 VDIR = os.environ.get("TDX_VIPDOC", r"C:/new_tdx64/vipdoc")
 
 
@@ -914,7 +914,9 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
     prev_capital = INIT_CAPITAL
     capitals, rets, kline = [], [], []
     dist = {"open": [], "high": [], "low": [], "close": []}
+    dist10 = {"open": [], "high": [], "low": [], "close": []}
     month, quarter, year = {}, {}, {}
+    month_cnt, quarter_cnt, year_cnt = {}, {}, {}
     fallback_days = 0
     fallback_dates = []
     bplus_days = 0
@@ -932,6 +934,8 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
                                     "low": round(capital, 2), "close": round(capital, 2)}
             for k in dist:
                 dist[k].append(None)
+            for k in dist10:
+                dist10[k].append(None)
             continue
         if pick_mode == "first":
             selected = [rows[0]]
@@ -1004,7 +1008,13 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         quarter[_quarter_of(date)] = quarter.get(_quarter_of(date), 1.0) * (1 + day_net)
         year[date[:4]] = year.get(date[:4], 1.0) * (1 + day_net)
         if valid:
+            n_tr = len(valid)
+            month_cnt[ym] = month_cnt.get(ym, 0) + n_tr
+            quarter_cnt[_quarter_of(date)] = quarter_cnt.get(_quarter_of(date), 0) + n_tr
+            year_cnt[date[:4]] = year_cnt.get(date[:4], 0) + n_tr
+        if valid:
             opcts, hpcts, lpcts, cpcts, vols = [], [], [], [], []
+            o10, h10, l10, c10 = [], [], [], []
             for row, buy, _sp, _reason, _ret, day_raw in valid:
                 if day_raw:
                     op, hp, lp, cp = day_raw
@@ -1015,6 +1025,13 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
                     hpcts.append((hp - buy) / buy)
                     lpcts.append((lp - buy) / buy)
                     cpcts.append((cp - buy) / buy)
+                    # 9:30–10:00 区间：开盘=首根5m开盘、最高/最低=9:35~10:00、收盘=10:00那根收盘
+                    bars10 = [b for b in ((_lc5_days(row[0]) or {}).get(date) or []) if b[0] <= 600]
+                    if bars10:
+                        o10.append((bars10[0][1] - buy) / buy)
+                        h10.append((max(b[2] for b in bars10) - buy) / buy)
+                        l10.append((min(b[3] for b in bars10) - buy) / buy)
+                        c10.append((bars10[-1][4] - buy) / buy)
                     v = _f(row[8])
                     if v:
                         vols.append(v)
@@ -1034,15 +1051,27 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
                 dist["high"].append(sum(hpcts) / len(hpcts))
                 dist["low"].append(sum(lpcts) / len(lpcts))
                 dist["close"].append(sum(cpcts) / len(cpcts))
+                if o10:
+                    dist10["open"].append(sum(o10) / len(o10))
+                    dist10["high"].append(sum(h10) / len(h10))
+                    dist10["low"].append(sum(l10) / len(l10))
+                    dist10["close"].append(sum(c10) / len(c10))
+                else:
+                    for k in dist10:
+                        dist10[k].append(None)
             else:
                 kline.append(None)
                 for k in dist:
                     dist[k].append(None)
+                for k in dist10:
+                    dist10[k].append(None)
             prev_capital = k_close
         else:
             kline.append(None)
             for k in dist:
                 dist[k].append(None)
+            for k in dist10:
+                dist10[k].append(None)
         cap_candle_map[date] = _equity_candle(open_capital, capital, paths)
 
     metrics = _metrics(capitals, rets)
@@ -1099,13 +1128,14 @@ def run_bplus(root, strategy="TPO_M5", months=12, pick_mode="first", refresh=Fal
         "latestTradeDate": all_dates[-1] if all_dates else None,
         "todayIncluded": bool(all_dates and all_dates[-1] == max(
             [d for d in all_trade_days if d <= _dt.date.today().strftime("%Y%m%d")] or [all_dates[-1]])),
-        "monthRet": [{"k": k, "ret": round((v - 1) * 100, 1)} for k, v in sorted(month.items())],
-        "quarterRet": [{"k": k, "ret": round((v - 1) * 100, 1)} for k, v in sorted(quarter.items())],
-        "yearRet": [{"k": k, "ret": round((v - 1) * 100, 1)} for k, v in sorted(year.items())],
+        "monthRet": [{"k": k, "ret": round((v - 1) * 100, 1), "cnt": month_cnt.get(k, 0)} for k, v in sorted(month.items())],
+        "quarterRet": [{"k": k, "ret": round((v - 1) * 100, 1), "cnt": quarter_cnt.get(k, 0)} for k, v in sorted(quarter.items())],
+        "yearRet": [{"k": k, "ret": round((v - 1) * 100, 1), "cnt": year_cnt.get(k, 0)} for k, v in sorted(year.items())],
         "capitalKline": kline,
         "capitalCandles": capital_candles,
         "sentiment": sentiment,
         "dist": dist,
+        "dist10": dist10,
         "exDateTrades": len(ex_dates),
         "exDateDetails": ex_dates[:20],
         "fallbackDates": fallback_dates[:10],

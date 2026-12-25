@@ -78,3 +78,5 @@
 .bt-ret-year { padding: 2px 5px; font-size: 10.5px; max-width: 86px; }
 .bt-ret-hint { color: #64748b !important; font-size: 9.5px; margin-left: auto; white-space: nowrap; }
 .bt-metric-scope { font-size: 9px; color: #64748b; padding: 0 2px 1px; margin-top: -2px; }
+
+.ret-cnt { color: #64748b; font-size: 8.5px; font-weight: 400; margin-left: 3px; }

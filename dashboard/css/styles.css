@@ -315,10 +315,10 @@ input.input:focus { border-color: #3b82f6; box-shadow: 0 0 0 2px rgba(59,130,246
 .ret-val { font-family: var(--mono); font-size: 10.5px; text-align: right; }
 .ret-val.up { color: var(--up); }
 .ret-val.down { color: var(--down); }
-.dist-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.dist-groups { display: grid; grid-template-columns: 1fr; gap: 12px; }
 .dist-group { background: #0d131c; border: 1px solid var(--border-soft); border-radius: 7px; padding: 10px; }
 .dist-group-h { font-size: 11.5px; color: #c8d6e8; margin-bottom: 8px; }
-.dist-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.dist-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .dist-box { min-width: 0; }
 .dist-title { font-size: 10.5px; color: var(--muted-2); margin-bottom: 4px; }
 .dist-bars { display: flex; align-items: flex-end; gap: 2px; height: 84px; background: #0a0f16; border: 1px solid #18212e; border-radius: 4px; padding: 3px; }
